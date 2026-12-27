@@ -14,9 +14,7 @@ reg add HKCU\SOFTWARE\Microsoft\Avalon.Graphics /v DisableHWAcceleration /t REG_
 
 **Secure Boot has to be off, and Windows runs in test mode.** The graphics driver isn't signed by Microsoft.
 
-**A breakpoint in the kernel makes the kernel slow.** Breakpoints, watchpoints and single steps of 64-bit programs run inside the engine at full speed. In the kernel they stop at the right place too, but QEMU's emulator takes over, as in the original. While a hardware breakpoint is set on a kernel address, kernel code on that processor runs at less than 1% of its speed. With a watchpoint it is 38%. A single step takes about 0.2 ms. ([The test](../Source/HybridHypervisor/Tests/windows-driver))
-
-**Nobody has tried to stop the kernel from a second computer.** WinDbg reads the running kernel from inside the same Windows. Breaking into it over the network or a serial port should work, because the parts for it are there, but we don't know.
+**A hardware breakpoint in the kernel makes the kernel slow.** In programs, breakpoints, watchpoints and single steps run inside the engine at full speed. In the kernel they stop at the right place too, but QEMU's emulator takes over, as in the original. While a hardware breakpoint is set on a kernel address, kernel code on that processor runs at less than 1% of its speed. With a watchpoint it is 38%. A single step takes about 0.2 ms. `int3`, the kind that WinDbg's `bp` sets, doesn't slow anything. ([The test](../Source/HybridHypervisor/Tests/windows-driver))
 
 **Disk reads stop for a moment while Windows writes a lot.** Windows asks the drive to empty its cache and sends no reads until that is done. An external USB drive needed 40 to 190 ms for it, about every two seconds. The Mac's internal drive takes 0.3 ms.
 

@@ -62,7 +62,7 @@ h1 br.phone { display: none }
 .names code { margin-right: .7rem }
 .names code span { display: inline-block; min-width: 1.45em; text-align: right; margin-right: .35em; opacity: .75 }
 .names .here { color: var(--ink) }
-.efer figcaption { color: var(--muted); font-size: 1rem; display: flex; flex-wrap: wrap; gap: .2rem 1rem; align-items: baseline }
+.efer figcaption { color: var(--muted); font-size: 1rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: .2rem 1.5rem; align-items: baseline; margin-bottom: 1.4rem }
 
 @media (prefers-reduced-motion: no-preference) {
   .bits .set { animation: ring .26s linear var(--at) backwards }

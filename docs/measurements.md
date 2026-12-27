@@ -53,6 +53,19 @@ Here QEMU's emulator does the work, in Longmode as in the original, and that is 
 
 All 25 checks of that driver were right, each time we ran them.
 
+### From outside
+
+[A small debugger of our own](../Source/HybridHypervisor/Tests/windows-debugger) stops Windows through its first serial port, with the protocol that WinDbg speaks. Windows had four processors here.
+
+| | Longmode |
+|---|---|
+| Stopping Windows | 12 to 29 ms, mostly about 20 |
+| One single step, with the messages there and back | 11 to 21 ms |
+| Breakpoints, hardware breakpoints and watchpoints, 20 of each | all in the right place |
+| 500 single steps, each compared with the instruction it ran | all right |
+| Stopping again and again for a minute | 445 stops, none lost |
+| Crashing Windows, as WinDbg's `.crash` does | the dump is saved, and Windows answers again 44 seconds after the restart |
+
 ## Programs that only compute
 
 Here the original was good already, and there was little to gain.
@@ -121,7 +134,7 @@ Some operations are a little slower than in the original when nothing else happe
 
 ## Where the processor time goes now
 
-One start of Windows and eight program starts, 175 seconds of processor time (435 before):
+One start of Windows and eight program starts, one run, with the engine's own counters on. They count the time of the eight virtual processors, without waiting for work: 175 seconds, and 435 before. This isn't the processor time of the first table, because time spent waiting for a lock counts here.
 
 | | Share |
 |---|---|
@@ -130,9 +143,21 @@ One start of Windows and eight program starts, 175 seconds of processor time (43
 | Translating new code | 15% |
 | Everything else that leaves the virtual machine | 5% |
 
+## Network
+
+We changed nothing here, so there is no comparison. This is only a check that it works, with a server on the same Mac. Windows had four processors.
+
+| | |
+|---|---|
+| From the Mac to Windows, 512 MB, three times | 641 to 734 MB/s |
+| From Windows to the Mac, 256 MB, three times | 176 to 271 MB/s |
+| 200 MB of random data, received four times at once and sent back | all eight checksums right |
+
+Windows gets its address by itself and reaches the internet through the Mac's own connection.
+
 ## What hasn't been measured
 
-- 3D graphics, network, sound quality and USB.
+- 3D graphics, sound quality and USB.
 - Windows versions other than 11 for x64.
 - Parallels, UTM and a real x64 PC. We don't claim to be faster than any of them.
 - Macs other than the one above.

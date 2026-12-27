@@ -41,7 +41,7 @@ If a program in Windows can get at your Mac, or at another program's memory, ple
 python3 Source/HybridHypervisor/Tests/longmode/check.py
 ```
 
-These are 42 checks, and they take a little over a minute. No Windows is needed. The tests let the engine run programs made up at random and compare every register, flag and byte of memory with what Rosetta or QEMU's own emulator makes of them, or with a model. With `--all` there are 311, which takes 13 minutes. Four more join in after `brew install lld`.
+These are 43 checks, and they take about a minute and a half. No Windows is needed. The tests let the engine run programs made up at random and compare every register, flag and byte of memory with what Rosetta or QEMU's own emulator makes of them, or with a model. With `--all` there are 326, which takes about 16 minutes. Four more join in after `brew install lld`.
 
 If you change what a translated instruction does, or when a page or a piece of code counts as changed, run `--all`. A mistake there doesn't crash. It makes a program calculate wrongly some hours later.
 
