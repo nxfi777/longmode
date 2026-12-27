@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * QEMU Block backends
  *
@@ -1574,7 +1575,17 @@ typedef struct BlkAioEmAIOCB {
     BlkRwCo rwco;
     int64_t bytes;
     bool has_returned;
+    struct BlkAioEmAIOCB *next_over;
 } BlkAioEmAIOCB;
+
+/*
+ * Requests that were over without having had to wait, between blk_aio_direct_begin() and blk_aio_direct_end(): the latter calls their callbacks.
+ * Otherwise a bottom half does, for which the main loop has to be woken.
+ */
+static __thread struct {
+    bool on;
+    BlkAioEmAIOCB *first, *last;
+} blk_direct;
 
 static const AIOCBInfo blk_aio_em_aiocb_info = {
     .aiocb_size         = sizeof(BlkAioEmAIOCB),
@@ -1622,11 +1633,39 @@ static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
 
     acb->has_returned = true;
     if (acb->rwco.ret != NOT_DONE) {
+        if (blk_direct.on) {
+            acb->next_over = NULL;
+            if (blk_direct.first) {
+                blk_direct.last->next_over = acb;
+            } else {
+                blk_direct.first = acb;
+            }
+            blk_direct.last = acb;
+            return &acb->common;
+        }
         replay_bh_schedule_oneshot_event(qemu_get_current_aio_context(),
                                          blk_aio_complete_bh, acb);
     }
 
     return &acb->common;
+}
+
+void blk_aio_direct_begin(void)
+{
+    assert(!blk_direct.on);
+    blk_direct.on = replay_mode == REPLAY_MODE_NONE;
+}
+
+void blk_aio_direct_end(void)
+{
+    BlkAioEmAIOCB *acb;
+
+    while ((acb = blk_direct.first)) {
+        /* The callback may start another request, which then comes last */
+        blk_direct.first = acb->next_over;
+        blk_aio_complete(acb);
+    }
+    blk_direct.on = false;
 }
 
 static void coroutine_fn blk_aio_read_entry(void *opaque)

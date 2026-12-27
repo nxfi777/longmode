@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * QEMU Block backends
  *
@@ -44,6 +45,13 @@ char *blk_get_attached_dev_id(BlockBackend *blk);
 BlockAIOCB *blk_aio_pwrite_zeroes(BlockBackend *blk, int64_t offset,
                                   int64_t bytes, BdrvRequestFlags flags,
                                   BlockCompletionFunc *cb, void *opaque);
+
+/*
+ * In between, on this thread, the callback of a blk_aio_*() request that doesn't have to wait for anything comes at the end, from
+ * blk_aio_direct_end(), instead of from a bottom half. As always it doesn't come before the call that started the request returns.
+ */
+void blk_aio_direct_begin(void);
+void blk_aio_direct_end(void);
 
 BlockAIOCB *blk_aio_preadv(BlockBackend *blk, int64_t offset,
                            QEMUIOVector *qiov, BdrvRequestFlags flags,

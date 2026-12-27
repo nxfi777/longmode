@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * Definitions for Hyper-V guest/hypervisor interaction
  *
@@ -26,6 +27,14 @@
 #define HV_STATUS_INSUFFICIENT_BUFFERS        19
 #define HV_STATUS_NOT_ACKNOWLEDGED            20
 #define HV_STATUS_NO_DATA                     27
+
+/*
+ * Extended hypercalls, which a guest may try when CPUID 0x40000003 EBX has
+ * HV_ENABLE_EXTENDED_HYPERCALLS
+ */
+#define HVCALL_EXT_QUERY_CAPABILITIES         0x8001
+#define HVCALL_EXT_GET_BOOT_ZEROED_MEMORY     0x8002
+#define HV_EXT_CAPABILITY_BOOT_ZEROED_MEMORY  (1ull << 0)
 
 /*
  * Hypercall numbers

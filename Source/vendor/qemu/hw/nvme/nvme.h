@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * QEMU NVM Express
  *
@@ -544,6 +545,9 @@ typedef struct NvmeCQueue {
     QEMUBH      *bh;
     EventNotifier notifier;
     bool        ioeventfd_enabled;
+    bool        direct;     /* entries are posted by nvme_process_sq_direct() */
+    int64_t     direct_since;   /* answered there without a pause since then */
+    int64_t     direct_last;    /* and the last time */
     QTAILQ_HEAD(, NvmeSQueue) sq_list;
     QTAILQ_HEAD(, NvmeRequest) req_list;
 } NvmeCQueue;

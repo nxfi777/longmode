@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  *  i386 CPUID, CPU class, definitions, models
  *
@@ -8694,7 +8695,14 @@ static void tcg_hyperv_cpuid(X86CPU *cpu, CPUX86State *env, uint32_t index,
         if (hyperv_feat_enabled(cpu, HYPERV_FEAT_FREQUENCIES)) {
             *eax |= HV_ACCESS_FREQUENCY_MSRS;
         }
+        if (tcg_hv_boot_zeroed()) {
+            *ebx |= 1u << 20; /* EnableExtendedHypercalls */
+        }
         *edx = HV_CPU_DYNAMIC_PARTITIONING_AVAILABLE;
+        if (tcg_hv_guest_idle()) {
+            *eax |= HV_ACCESS_GUEST_IDLE;
+            *edx |= HV_GUEST_IDLE_STATE_AVAILABLE;
+        }
         if (hyperv_feat_enabled(cpu, HYPERV_FEAT_FREQUENCIES)) {
             *edx |= HV_FREQUENCY_MSRS_AVAILABLE;
         }
@@ -10358,6 +10366,22 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
     }
 
 #if !defined(CONFIG_USER_ONLY)
+    {
+        /* VAG_CPU_HIDE=adx,gfni: what the guest shouldn't see although the command line asks for it */
+        const char *hide = getenv("VAG_CPU_HIDE");
+        g_auto(GStrv) names = g_strsplit(hide ? hide : "", ",", -1);
+        for (int n = 0; names[n]; n++) {
+            for (FeatureWord w = 0; w < FEATURE_WORDS; w++) {
+                for (int i = 0; i < 64; i++) {
+                    const char *f = feature_word_info[w].feat_names[i];
+                    if (f && names[n][0] && !strcmp(f, names[n])) {
+                        env->features[w] &= ~(1ULL << i);
+                        info_report("hidden from the guest: %s", f);
+                    }
+                }
+            }
+        }
+    }
     {
         const char *hvdbt_env = getenv("LC_HVDBT");
         if (hvdbt_env && strcmp(hvdbt_env, "1") == 0 &&

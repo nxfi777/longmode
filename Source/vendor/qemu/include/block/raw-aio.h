@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * Declarations for AIO in the raw protocol
  *
@@ -85,6 +86,11 @@ static inline bool luring_has_fua(void)
 {
     return false;
 }
+#endif
+
+#ifndef _WIN32
+/* Set by the emulator, not by tools: disks are opened to start a guest from, see raw_boot_reads_start() in file-posix.c */
+extern bool raw_boot_reads;
 #endif
 
 #ifdef _WIN32

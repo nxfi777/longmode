@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * Block driver for RAW files (posix)
  *
@@ -59,6 +60,10 @@
 //#include <IOKit/storage/IOCDTypes.h>
 #include <IOKit/storage/IODVDMedia.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #endif
 
 #ifdef __sun__
@@ -149,6 +154,8 @@
  */
 #define SG_IO_MAX_RETRIES 8
 
+#define RAW_READING_MAX 64
+
 typedef struct BDRVRawState {
     int fd;
     bool use_lock;
@@ -190,6 +197,21 @@ typedef struct BDRVRawState {
     } stats;
 
     PRManager *pr_mgr;
+
+#if defined(__APPLE__) && (__MACH__)
+    /* The file mapped for reading, see raw_read_cached(); NULL if it isn't used */
+    char *cache_map;
+    uint64_t cache_map_size;
+    /* What threads of the pool are reading at the moment: such pages are in the cache already, but their data isn't */
+    QemuSpin reading_lock;
+    int reading_count, reading_more;    /* more: those the table had no room for */
+    uint64_t reads_at_once, reads_by_pool;      /* told at the end if VAG_READ_COUNT is set */
+    struct {
+        uint64_t first, end;
+    } reading[RAW_READING_MAX];
+    struct RawBootReads *boot_reads;    /* what the guest reads while it starts */
+    struct RawBootFetch *boot_fetch;    /* what it read last time, in advance */
+#endif
 } BDRVRawState;
 
 typedef struct BDRVRawReopenState {
@@ -606,6 +628,570 @@ static QemuOptsList raw_runtime_opts = {
 
 static const char *const mutable_opts[] = { "x-check-cache-dropped", NULL };
 
+bool raw_boot_reads;
+
+#if defined(__APPLE__) && (__MACH__)
+#define RAW_CACHED_MAX (256 * KiB)
+
+/*
+ * The mapping raw_read_cached() uses. It takes addresses only, no memory, so it is made large enough for the file to grow; what lies beyond the
+ * file's end counts as not cached. VAG_READ_CACHED=0 does without.
+ */
+static void raw_cache_map(BDRVRawState *s, uint64_t length)
+{
+    uint64_t size = ROUND_UP(length, qemu_real_host_page_size()) + 256 * GiB;
+    void *map;
+
+    if (!g_strcmp0(getenv("VAG_READ_CACHED"), "0")) {
+        return;
+    }
+    map = mmap(NULL, size, PROT_READ, MAP_SHARED, s->fd, 0);
+    if (map != MAP_FAILED) {
+        s->cache_map = map;
+        s->cache_map_size = size;
+        qemu_spin_init(&s->reading_lock);
+    }
+}
+
+static void raw_reading_begin(BDRVRawState *s, uint64_t offset, uint64_t bytes)
+{
+    if (s->cache_map) {
+        qemu_spin_lock(&s->reading_lock);
+        s->reads_by_pool++;
+        if (s->reading_count < RAW_READING_MAX) {
+            s->reading[s->reading_count].first = offset;
+            s->reading[s->reading_count++].end = offset + bytes;
+        } else {
+            s->reading_more++;
+        }
+        qemu_spin_unlock(&s->reading_lock);
+    }
+}
+
+static void raw_reading_end(BDRVRawState *s, uint64_t offset, uint64_t bytes)
+{
+    int i;
+
+    if (s->cache_map) {
+        qemu_spin_lock(&s->reading_lock);
+        for (i = 0; i < s->reading_count; i++) {
+            if (s->reading[i].first == offset &&
+                s->reading[i].end == offset + bytes) {
+                break;
+            }
+        }
+        if (i < s->reading_count) {
+            s->reading[i] = s->reading[--s->reading_count];
+        } else {
+            s->reading_more--;
+        }
+        qemu_spin_unlock(&s->reading_lock);
+    }
+}
+
+static bool raw_being_read(BDRVRawState *s, uint64_t first, uint64_t end)
+{
+    bool found;
+
+    if (!qatomic_read(&s->reading_count)) {
+        return false;
+    }
+    qemu_spin_lock(&s->reading_lock);
+    found = s->reading_more > 0;
+    for (int i = 0; i < s->reading_count && !found; i++) {
+        found = s->reading[i].first < end && s->reading[i].end > first;
+    }
+    qemu_spin_unlock(&s->reading_lock);
+    return found;
+}
+
+static void raw_cache_unmap(BDRVRawState *s)
+{
+    if (s->cache_map) {
+        munmap(s->cache_map, s->cache_map_size);
+        s->cache_map = NULL;
+        if (getenv("VAG_READ_COUNT")) {
+            error_printf("reads: %" PRIu64 " at once, %" PRIu64 " by the pool\n",
+                         s->reads_at_once, s->reads_by_pool);
+        }
+    }
+}
+
+/*
+ * A guest reads much the same things each time it starts, mostly in small pieces and one after the other, and waits for each. So what is read in
+ * the first BOOT_READS_S seconds is noted, and at the next start it is read into macOS' cache in advance, in the same order: while the firmware
+ * is at work the disk has nothing to do. A few threads do that with ordinary reads and stop while the guest itself waits for the disk. (Asking
+ * for all of it at once with F_RDADVISE is quicker, but then the guest's own reads wait behind it: 2.8 s were measured.) What isn't needed after
+ * all is the first thing macOS drops from its cache again.
+ * When other programs keep the drive or the processors busy, a start gets less far in that time. Then it is noted on until as much has been read
+ * as at the last start, or BOOT_READS_MAX_S are over: a slow start doesn't leave the next one with half a list.
+ * The list is kept in the machine's folder, STATE_FOLDER beside the folder the image is in; without such a folder nothing is noted.
+ * VAG_BOOT_READS=0 turns it off, any other value is a folder for the lists.
+ */
+#define BOOT_READS_S 45
+#define BOOT_READS_MAX_S 180
+#define BOOT_READS_MAX 65536            /* requests */
+#define BOOT_READS_MAX_BYTES (2 * GiB)  /* and no more than an eighth of the memory */
+#define BOOT_FETCH_THREADS 3
+#define BOOT_FETCH_PIECE (256 * KiB)
+#define BOOT_READS_MAGIC 0x3230534452544256ull /* then the ranges, and the requests they come from */
+#define STATE_FOLDER "../State"
+
+typedef struct RawBootRead {
+    uint64_t offset;
+    uint64_t bytes;
+} RawBootRead;
+
+typedef struct RawBootReads {
+    QemuMutex lock;
+    char *name;
+    int64_t until, latest;
+    size_t count;
+    size_t enough;                      /* about as many as at the last start */
+    RawBootRead *read;                  /* NULL once the time is over */
+} RawBootReads;
+
+static int raw_boot_read_cmp(const void *a, const void *b)
+{
+    const RawBootRead *x = a, *y = b;
+
+    return x->offset < y->offset ? -1 : x->offset > y->offset;
+}
+
+/* Puts requests that touch or nearly touch together; their order in time is kept by groups */
+static size_t raw_boot_reads_merge(RawBootRead *r, size_t count)
+{
+    const size_t group = 2048;
+    size_t out = 0;
+
+    for (size_t i = 0; i < count; i += group) {
+        size_t n = MIN(group, count - i), first = out;
+
+        qsort(r + i, n, sizeof(*r), raw_boot_read_cmp);
+        for (size_t j = i; j < i + n; j++) {
+            RawBootRead x = r[j];
+
+            if (out > first &&
+                x.offset <= r[out - 1].offset + r[out - 1].bytes + 64 * KiB) {
+                r[out - 1].bytes = MAX(r[out - 1].bytes,
+                                       x.offset + x.bytes - r[out - 1].offset);
+            } else {
+                r[out++] = x;
+            }
+        }
+    }
+    return out;
+}
+
+static void *raw_boot_reads_save(void *opaque)
+{
+    RawBootReads *b = opaque;
+    uint64_t head[3] = { BOOT_READS_MAGIC };
+    g_autofree char *tmp = g_strdup_printf("%s.new", b->name);
+    int fd;
+
+    head[2] = b->count;
+    head[1] = b->count = raw_boot_reads_merge(b->read, b->count);
+    fd = qemu_create(tmp, O_WRONLY | O_TRUNC, 0600, NULL);
+    if (fd >= 0) {
+        size_t size = b->count * sizeof(b->read[0]);
+        bool ok = qemu_write_full(fd, head, sizeof(head)) == sizeof(head) &&
+                  qemu_write_full(fd, b->read, size) == size;
+
+        qemu_close(fd);
+        if (!ok || rename(tmp, b->name)) {
+            unlink(tmp);
+        }
+    }
+    g_free(b->read);
+    g_free(b->name);
+    g_free(b);
+    return NULL;
+}
+
+/* The time is over: what was noted goes to a thread that writes it down */
+static void raw_boot_reads_end(RawBootReads *b)
+{
+    RawBootReads *over = NULL;
+    QemuThread thread;
+
+    qemu_mutex_lock(&b->lock);
+    if (b->read) {
+        over = g_new0(RawBootReads, 1);
+        over->name = g_strdup(b->name);
+        over->count = b->count;
+        over->read = b->read;
+        qatomic_set(&b->read, NULL);
+    }
+    qemu_mutex_unlock(&b->lock);
+    if (over) {
+        qemu_thread_create(&thread, "boot-reads", raw_boot_reads_save, over,
+                           QEMU_THREAD_DETACHED);
+    }
+}
+
+static void raw_boot_reads_note(BDRVRawState *s, uint64_t offset,
+                                uint64_t bytes)
+{
+    RawBootReads *b = s->boot_reads;
+    int64_t now;
+    bool full;
+
+    if (likely(!b || !qatomic_read(&b->read))) {
+        return;
+    }
+    qemu_mutex_lock(&b->lock);
+    now = get_clock();
+    full = b->count == BOOT_READS_MAX || now > b->latest ||
+           (now > b->until && b->count >= b->enough);
+    if (b->read && !full) {
+        b->read[b->count++] = (RawBootRead) { offset, bytes };
+    }
+    qemu_mutex_unlock(&b->lock);
+    if (full) {
+        raw_boot_reads_end(b);
+    }
+}
+
+static void raw_boot_reads_free(BDRVRawState *s)
+{
+    if (s->boot_reads) {
+        /* Switched off early: not a whole start, the old list is the better one */
+        g_free(s->boot_reads->read);
+        g_free(s->boot_reads->name);
+        qemu_mutex_destroy(&s->boot_reads->lock);
+        g_free(s->boot_reads);
+        s->boot_reads = NULL;
+    }
+}
+
+typedef struct RawBootFetch {
+    int refs;
+    int fd;
+    char *map;                          /* tells what is cached already */
+    uint64_t map_size;
+    char *list;
+    RawBootRead *read;
+    uint64_t count, next, done;         /* next: range, done: bytes of it */
+    uint64_t left;                      /* bytes that may still be read */
+    QemuMutex lock;
+    int guest_waits;                    /* the guest's own reads under way */
+    int threads;
+    uint64_t at[BOOT_FETCH_THREADS];    /* where each is reading, plus one; or 0 */
+    bool stop;
+} RawBootFetch;
+
+static void raw_boot_fetch_unref(RawBootFetch *f)
+{
+    if (qatomic_fetch_dec(&f->refs) == 1) {
+        if (f->map) {
+            munmap(f->map, f->map_size);
+        }
+        qemu_close(f->fd);
+        qemu_mutex_destroy(&f->lock);
+        g_free(f->list);
+        g_free(f);
+    }
+}
+
+/* The next piece to read; false when there is none, or the Mac is short of memory */
+static bool raw_boot_fetch_next(RawBootFetch *f, uint64_t *offset, size_t *bytes)
+{
+    bool more = false;
+
+    qemu_mutex_lock(&f->lock);
+    while (f->next < f->count && f->done >= f->read[f->next].bytes) {
+        f->next++;
+        f->done = 0;
+        if (f->next % 256 == 0) {
+            int level = 0;
+            size_t size = sizeof(level);
+
+            if (!sysctlbyname("kern.memorystatus_vm_pressure_level", &level,
+                              &size, NULL, 0) && level > 1) {
+                f->stop = true;
+            }
+        }
+    }
+    if (f->next < f->count && f->left && !f->stop) {
+        *offset = f->read[f->next].offset + f->done;
+        *bytes = MIN(MIN(f->read[f->next].bytes - f->done, BOOT_FETCH_PIECE),
+                     f->left);
+        f->done += *bytes;
+        f->left -= *bytes;
+        more = true;
+    }
+    qemu_mutex_unlock(&f->lock);
+    return more;
+}
+
+static void *raw_boot_reads_fetch(void *opaque)
+{
+    RawBootFetch *f = opaque;
+    int me = qatomic_fetch_inc(&f->threads);
+    size_t page = qemu_real_host_page_size(), bytes;
+    g_autofree char *to = g_malloc(BOOT_FETCH_PIECE);
+    char in_core[BOOT_FETCH_PIECE / 4096 + 1];
+    uint64_t offset;
+
+    while (raw_boot_fetch_next(f, &offset, &bytes)) {
+        uint64_t first = QEMU_ALIGN_DOWN(offset, page);
+        uint64_t pages = (QEMU_ALIGN_UP(offset + bytes, page) - first) / page, i;
+
+        if (mincore(f->map + first, pages * page, in_core)) {
+            break;
+        }
+        for (i = 0; i < pages && (in_core[i] & MINCORE_INCORE); i++) {
+        }
+        if (i == pages) {
+            continue;
+        }
+        while (qatomic_read(&f->guest_waits) > 0 && !qatomic_read(&f->stop)) {
+            g_usleep(100);
+        }
+        if (qatomic_read(&f->stop)) {
+            break;
+        }
+        qatomic_set(&f->at[me], offset + 1);
+        if (pread(f->fd, to, bytes, offset) <= 0) {
+            break;
+        }
+        qatomic_set(&f->at[me], 0);
+    }
+    qatomic_set(&f->at[me], 0);
+    raw_boot_fetch_unref(f);
+    return NULL;
+}
+
+/* Reads the list and starts the threads; NULL if there is nothing to fetch */
+static RawBootFetch *raw_boot_fetch_start(BDRVRawState *s, const char *name,
+                                          uint64_t *requests)
+{
+    g_autofree char *list = NULL;
+    RawBootFetch *f;
+    uint64_t *head, memory = 0;
+    size_t memory_size = sizeof(memory);
+    struct stat st;
+    QemuThread thread;
+    gsize size;
+    void *map;
+    int fd;
+
+    if (!g_file_get_contents(name, &list, &size, NULL) ||
+        size < 3 * sizeof(*head)) {
+        return NULL;
+    }
+    head = (uint64_t *)list;
+    if (head[0] != BOOT_READS_MAGIC || head[1] > BOOT_READS_MAX ||
+        size != 3 * sizeof(*head) + head[1] * sizeof(RawBootRead) ||
+        fstat(s->fd, &st) || !st.st_size) {
+        return NULL;
+    }
+    *requests = head[2];
+    fd = qemu_dup(s->fd);
+    if (fd < 0) {
+        return NULL;
+    }
+    map = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        qemu_close(fd);
+        return NULL;
+    }
+    sysctlbyname("hw.memsize", &memory, &memory_size, NULL, 0);
+
+    f = g_new0(RawBootFetch, 1);
+    f->refs = 1 + BOOT_FETCH_THREADS;
+    f->fd = fd;
+    f->map = map;
+    f->map_size = st.st_size;
+    f->count = head[1];
+    f->read = (RawBootRead *)(head + 3);
+    f->list = g_steal_pointer(&list);
+    for (uint64_t i = 0; i < f->count; i++) {
+        /* Not in this file: the list is damaged or belongs to another one */
+        if (f->read[i].offset > f->map_size ||
+            f->read[i].bytes > f->map_size - f->read[i].offset) {
+            f->read[i].bytes = 0;
+        }
+    }
+    f->left = MIN(BOOT_READS_MAX_BYTES, memory / 8);
+    qemu_mutex_init(&f->lock);
+    for (int i = 0; i < BOOT_FETCH_THREADS; i++) {
+        qemu_thread_create(&thread, "boot-fetch", raw_boot_reads_fetch, f,
+                           QEMU_THREAD_DETACHED);
+    }
+    return f;
+}
+
+static void raw_boot_fetch_stop(BDRVRawState *s)
+{
+    if (s->boot_fetch) {
+        qatomic_set(&s->boot_fetch->stop, true);
+        raw_boot_fetch_unref(s->boot_fetch);
+        s->boot_fetch = NULL;
+    }
+}
+
+static bool raw_boot_fetch_reads(BDRVRawState *s, uint64_t first, uint64_t end)
+{
+    if (s->boot_fetch) {
+        for (int i = 0; i < BOOT_FETCH_THREADS; i++) {
+            uint64_t at = qatomic_read(&s->boot_fetch->at[i]);
+
+            if (at && at - 1 < end && at - 1 + BOOT_FETCH_PIECE > first) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* The guest's own reads go first */
+static void raw_boot_fetch_guest(BDRVRawState *s, int more)
+{
+    if (s->boot_fetch) {
+        qatomic_add(&s->boot_fetch->guest_waits, more);
+    }
+}
+
+static void raw_boot_reads_start(BlockDriverState *bs, const char *image)
+{
+    BDRVRawState *s = bs->opaque;
+    const char *set = getenv("VAG_BOOT_READS");
+    g_autofree char *name = NULL, *file = NULL;
+    uint64_t requests = 0;
+    RawBootReads *b;
+
+    if (!raw_boot_reads || !g_strcmp0(set, "0")) {
+        return;
+    }
+    file = g_path_get_basename(image);
+    if (set && *set) {
+        name = g_strdup_printf("%s/%s.boot-reads", set, file);
+    } else {
+        g_autofree char *folder = g_path_get_dirname(image);
+        g_autofree char *state = g_build_filename(folder, STATE_FOLDER, NULL);
+
+        /* A machine's own disk, not one that is only looked at */
+        if (!(bs->open_flags & BDRV_O_RDWR) ||
+            !g_file_test(state, G_FILE_TEST_IS_DIR)) {
+            return;
+        }
+        name = g_strdup_printf("%s/%s.boot-reads", state, file);
+    }
+
+    s->boot_fetch = raw_boot_fetch_start(s, name, &requests);
+
+    b = g_new0(RawBootReads, 1);
+    qemu_mutex_init(&b->lock);
+    b->name = g_steal_pointer(&name);
+    b->until = get_clock() + BOOT_READS_S * NANOSECONDS_PER_SECOND;
+    b->latest = get_clock() + BOOT_READS_MAX_S * NANOSECONDS_PER_SECOND;
+    b->enough = MIN(requests, BOOT_READS_MAX) * 7 / 8;
+    b->read = g_new(RawBootRead, BOOT_READS_MAX);
+    s->boot_reads = b;
+}
+
+/*
+ * Data that macOS holds in its cache is read here and now: that is a copy of a microsecond or two, while passing it to a thread of the pool and
+ * hearing back takes a hundred. mincore() on a mapping of the file tells what is cached. The data is copied from the mapping too: a pread() may
+ * have to wait while the file is being flushed (88 ms were seen), the copy doesn't, and unlike with memcpy() data that is gone after all and
+ * can't be read again gives an error instead of a signal.
+ * Pages whose data is only on its way count as cached, too, and a copy waits for them. The caller holds the lock everybody needs, so it had better
+ * not wait: what our own threads are reading is known, and pages macOS reads ahead mostly show as modified. (So do pages with data that isn't on
+ * the disk yet; those take the usual way.)
+ * Returns false, for the pool to do it, whenever something isn't as simple as that.
+ */
+static bool raw_read_cached(BlockDriverState *bs, uint64_t offset,
+                            uint64_t bytes, QEMUIOVector *qiov)
+{
+    BDRVRawState *s = bs->opaque;
+    size_t page = qemu_real_host_page_size();
+    char in_core[RAW_CACHED_MAX / 4096 + 1];
+    uint64_t first = QEMU_ALIGN_DOWN(offset, page);
+    uint64_t end = QEMU_ALIGN_UP(offset + bytes, page);
+    char *from = s->cache_map + offset;
+
+    if (!s->cache_map || !bytes || bytes > RAW_CACHED_MAX ||
+        end > s->cache_map_size || (bs->open_flags & BDRV_O_NOCACHE)) {
+        return false;
+    }
+    if (raw_being_read(s, first, end) || raw_boot_fetch_reads(s, first, end) ||
+        mincore(s->cache_map + first, end - first, in_core)) {
+        return false;
+    }
+    for (uint64_t i = 0; i < (end - first) / page; i++) {
+        if ((in_core[i] & (MINCORE_INCORE | MINCORE_MODIFIED)) !=
+            MINCORE_INCORE) {
+            return false;
+        }
+    }
+    for (int i = 0; i < qiov->niov; i++) {
+        char *to = qiov->iov[i].iov_base;
+        size_t left = qiov->iov[i].iov_len;
+
+        while (left) {
+            /* Less than a page at a time: macOS exchanges whole pages instead of copying them, which is much slower, and "to" may be guest memory */
+            mach_vm_size_t n = MIN(left, page / 2), got = 0;
+
+            if (mach_vm_read_overwrite(mach_task_self(), (uintptr_t)from, n,
+                                       (uintptr_t)to, &got) != KERN_SUCCESS ||
+                got != n) {
+                return false;
+            }
+            from += n;
+            to += n;
+            left -= n;
+        }
+    }
+    qatomic_inc(&s->reads_at_once);
+    return true;
+}
+#else
+static void raw_cache_map(BDRVRawState *s, uint64_t length)
+{
+}
+
+static void raw_cache_unmap(BDRVRawState *s)
+{
+}
+
+static bool raw_read_cached(BlockDriverState *bs, uint64_t offset,
+                            uint64_t bytes, QEMUIOVector *qiov)
+{
+    return false;
+}
+
+static void raw_boot_reads_start(BlockDriverState *bs, const char *image)
+{
+}
+
+static void raw_boot_reads_note(BDRVRawState *s, uint64_t offset,
+                                uint64_t bytes)
+{
+}
+
+static void raw_boot_reads_free(BDRVRawState *s)
+{
+}
+
+static void raw_boot_fetch_stop(BDRVRawState *s)
+{
+}
+
+static void raw_boot_fetch_guest(BDRVRawState *s, int more)
+{
+}
+
+static void raw_reading_begin(BDRVRawState *s, uint64_t offset, uint64_t bytes)
+{
+}
+
+static void raw_reading_end(BDRVRawState *s, uint64_t offset, uint64_t bytes)
+{
+}
+#endif
+
 static int raw_open_common(BlockDriverState *bs, QDict *options,
                            int bdrv_flags, int open_flags,
                            bool device, Error **errp)
@@ -818,6 +1404,8 @@ static int raw_open_common(BlockDriverState *bs, QDict *options,
     if (S_ISREG(st.st_mode)) {
         /* When extending regular files, we get zeros from the OS */
         bs->supported_truncate_flags = BDRV_REQ_ZERO_WRITE;
+        raw_cache_map(s, st.st_size);
+        raw_boot_reads_start(bs, filename);
     }
     ret = 0;
 fail:
@@ -2640,7 +3228,22 @@ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
     };
 
     assert(qiov->size == bytes);
+    if (type == QEMU_AIO_READ) {
+        raw_boot_reads_note(s, offset, bytes);
+        if (raw_read_cached(bs, offset, bytes, qiov)) {
+            ret = 0;
+            goto out;
+        }
+    }
+    raw_boot_fetch_guest(s, 1);
+    if (type == QEMU_AIO_READ) {
+        raw_reading_begin(s, offset, bytes);
+    }
     ret = raw_thread_pool_submit(handle_aiocb_rw, &acb);
+    if (type == QEMU_AIO_READ) {
+        raw_reading_end(s, offset, bytes);
+    }
+    raw_boot_fetch_guest(s, -1);
     if (ret == 0 && (flags & BDRV_REQ_FUA)) {
         /* TODO Use pwritev2() instead if it's available */
         ret = bdrv_co_flush(bs);
@@ -2730,6 +3333,9 @@ static void raw_close(BlockDriverState *bs)
 #if defined(CONFIG_BLKZONED)
         g_free(bs->wps);
 #endif
+        raw_cache_unmap(s);
+        raw_boot_reads_free(s);
+        raw_boot_fetch_stop(s);
         qemu_close(s->fd);
         s->fd = -1;
     }

@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  *  i386 breakpoint helpers
  *
@@ -25,8 +26,8 @@
 G_NORETURN void helper_single_step(CPUX86State *env)
 {
 #ifndef CONFIG_USER_ONLY
-    check_hw_breakpoints(env, true);
-    env->dr[6] |= DR6_BS;
+    /* One event for the step and for the data the instruction has met. */
+    env->dr[6] = (env->dr[6] & ~0xf) | hw_watchpoint_hits(env) | DR6_BS;
 #endif
     raise_exception(env, EXCP01_DB);
 }

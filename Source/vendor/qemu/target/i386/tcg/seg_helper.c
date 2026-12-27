@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  *  x86 segmentation related helpers:
  *  TSS, interrupts, system calls, jumps and call/task gates, descriptors
@@ -709,7 +710,11 @@ static void do_interrupt_protected(CPUX86State *env, int intno, int is_int,
         set_rf = false;
     } else {
         old_eip = env->eip;
-        set_rf = exception_is_fault(intno);
+        /*
+         * A hardware interrupt comes between two instructions and pushes RF
+         * as it is; a string instruction with rounds left has set it itself.
+         */
+        set_rf = !is_hw && exception_is_fault(intno);
     }
 
     dt = &env->idt;
@@ -972,7 +977,11 @@ static void do_interrupt64(CPUX86State *env, int intno, int is_int,
         set_rf = false;
     } else {
         old_eip = env->eip;
-        set_rf = exception_is_fault(intno);
+        /*
+         * A hardware interrupt comes between two instructions and pushes RF
+         * as it is; a string instruction with rounds left has set it itself.
+         */
+        set_rf = !is_hw && exception_is_fault(intno);
     }
 
     dt = &env->idt;

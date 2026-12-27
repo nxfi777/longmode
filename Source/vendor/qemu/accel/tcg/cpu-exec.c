@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  *  emulator main execution loop
  *
@@ -643,6 +644,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
 {
     TranslationBlock *tb;
     int tb_exit;
+    volatile bool entered = false;
 
     if (sigsetjmp(cpu->jmp_env, 0) == 0) {
         start_exclusive();
@@ -698,10 +700,12 @@ void cpu_exec_step_atomic(CPUState *cpu)
         }
 
         cpu_exec_enter(cpu);
+        entered = true;
         /* execute the generated code */
         trace_exec_tb(tb, s.pc);
         cpu_tb_exec(cpu, tb, &tb_exit);
         cpu_exec_exit(cpu);
+        entered = false;
 #ifndef CONFIG_USER_ONLY
         if (tb_exit <= TB_EXIT_IDX1 &&
             unlikely(tcg_handoff && (tb->cflags & CF_HANDOFF_GUARD))) {
@@ -710,6 +714,10 @@ void cpu_exec_step_atomic(CPUState *cpu)
 #endif
     } else {
         cpu_exec_longjmp_cleanup(cpu);
+        if (entered) {
+            /* A fault or a watchpoint: x86 has its flags elsewhere in between. */
+            cpu_exec_exit(cpu);
+        }
     }
 
     /*

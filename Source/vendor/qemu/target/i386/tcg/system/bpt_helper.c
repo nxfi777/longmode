@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  *  i386 breakpoint helpers - system code
  *
@@ -207,6 +208,47 @@ bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update)
     return hit_enabled;
 }
 
+/*
+ * The data breakpoints that an instruction has met: a trap, after it. A
+ * breakpoint on the code of the next one is an event of its own.
+ */
+target_ulong hw_watchpoint_hits(CPUX86State *env)
+{
+    target_ulong hits = 0;
+
+    for (int reg = 0; reg < DR7_MAX_BP; reg++) {
+        int type = hw_breakpoint_type(env->dr[7], reg);
+
+        if ((type == DR7_TYPE_DATA_WR || type == DR7_TYPE_DATA_RW) &&
+            hw_breakpoint_enabled(env->dr[7], reg) &&
+            env->cpu_watchpoint[reg] &&
+            (env->cpu_watchpoint[reg]->flags & BP_WATCHPOINT_HIT)) {
+            hits |= 1 << reg;
+        }
+    }
+    return hits;
+}
+
+/*
+ * An event is delivered: the one that reports what the instruction has met,
+ * or a fault, and then the instruction starts again with nothing met.
+ */
+void hw_watchpoint_forget(CPUX86State *env)
+{
+    CPUState *cs = env_cpu(env);
+    CPUWatchpoint *wp;
+
+    if (cs->watchpoint_hit && (cs->watchpoint_hit->flags & BP_CPU)) {
+        cs->watchpoint_hit = NULL;
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_DEBUG);
+    }
+    QTAILQ_FOREACH(wp, &cs->watchpoints, entry) {
+        if (wp->flags & BP_CPU) {
+            wp->flags &= ~BP_WATCHPOINT_HIT;
+        }
+    }
+}
+
 void breakpoint_handler(CPUState *cs)
 {
     X86CPU *cpu = X86_CPU(cs);
@@ -214,8 +256,11 @@ void breakpoint_handler(CPUState *cs)
 
     if (cs->watchpoint_hit) {
         if (cs->watchpoint_hit->flags & BP_CPU) {
+            target_ulong hits = hw_watchpoint_hits(env);
+
             cs->watchpoint_hit = NULL;
-            if (check_hw_breakpoints(env, false)) {
+            if (hits) {
+                env->dr[6] = (env->dr[6] & ~0xf) | hits;
                 /*
                  * FIXME: #DB should be delayed by one instruction if
                  * INHIBIT_IRQ is set (STI cannot trigger a watchpoint).
@@ -231,6 +276,15 @@ void breakpoint_handler(CPUState *cs)
         if (cpu_breakpoint_test(cs, env->eip, BP_CPU)) {
             check_hw_breakpoints(env, true);
             raise_exception(env, EXCP01_DB);
+        }
+        if (!cpu_single_stepping(cs) &&
+            !cpu_breakpoint_test(cs, env->eip, BP_GDB)) {
+            /*
+             * What was met is gone: another event came first, and its handler
+             * has changed the debug registers. This isn't for a debugger
+             * outside, which may not even be there.
+             */
+            cpu_loop_exit_noexc(cs);
         }
     }
 }

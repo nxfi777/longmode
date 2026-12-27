@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  *  x86 misc helpers - system code
  *
@@ -35,6 +36,15 @@
 #include "accel/tcg/handoff.h"
 #include "hw/hyperv/hyperv-proto.h"
 #include "kvm/hyperv-proto.h"
+#include "hw/core/boards.h"
+#include "qemu/error-report.h"
+#include "qemu/rcu.h"
+#include "qemu/units.h"
+#ifdef CONFIG_DARWIN
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <dispatch/dispatch.h>
+#endif
 
 #define HVCALL_FLUSH_VIRTUAL_ADDRESS_SPACE    0x0002u
 #define HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST     0x0003u
@@ -782,6 +792,217 @@ G_NORETURN void helper_mwait(CPUX86State *env, int next_eip_addend)
     }
 }
 
+/*
+ * Reading HV_X64_MSR_GUEST_IDLE sleeps until an interrupt could be taken, also
+ * with IF clear. Windows switches the clock tick of an idle processor off only
+ * for this state: in hlt every one of them keeps waking 500 times a second.
+ * It is the engine that sleeps there; an instruction done here is over at once,
+ * which a guest has to expect.
+ */
+bool tcg_hv_guest_idle(void)
+{
+    static int on = -1;
+
+    if (qatomic_read(&on) < 0) {
+        const char *s = getenv("VAG_GUEST_IDLE");
+        qatomic_set(&on, tcg_handoff && !(s && !strcmp(s, "0")));
+    }
+    return qatomic_read(&on);
+}
+
+/*
+ * HvExtCallGetBootZeroedMemory. Windows' boot loader asks which memory is still
+ * zero, and then neither it nor the kernel clears that again. Without an answer
+ * Windows clears all of its free memory in the first minute, and macOS has to
+ * find a real page for each of those.
+ * Here it is the memory that the guest has never touched. macOS knows: it has
+ * no page for it, neither in memory nor compressed. Only whole host pages of
+ * anonymous memory count.
+ */
+bool tcg_hv_boot_zeroed(void)
+{
+#ifdef CONFIG_DARWIN
+    static int on = -1;
+
+    if (qatomic_read(&on) < 0) {
+        const char *s = getenv("VAG_BOOT_ZERO");
+        qatomic_set(&on, !(s && !strcmp(s, "0")));
+    }
+    return qatomic_read(&on);
+#else
+    return false;
+#endif
+}
+
+#ifdef CONFIG_DARWIN
+#define HV_ZEROED_RANGES 255 /* as many as fit on the page after the count */
+
+typedef struct HvZeroed {
+    struct {
+        uint64_t page, pages; /* of 4 KB */
+    } range[HV_ZEROED_RANGES];
+    uint64_t start, end;      /* the one that is growing, guest addresses */
+    uint64_t found;           /* bytes, reported or not */
+    unsigned int n;
+} HvZeroed;
+
+static void hv_zeroed_done(HvZeroed *z)
+{
+    uint64_t pages = (z->end - z->start) >> 12;
+    unsigned int at = z->n;
+
+    z->found += z->end - z->start;
+    if (at == HV_ZEROED_RANGES) { /* the smallest one has to go */
+        at = 0;
+        for (unsigned int i = 1; i < HV_ZEROED_RANGES; i++) {
+            if (z->range[i].pages < z->range[at].pages) {
+                at = i;
+            }
+        }
+        if (z->range[at].pages >= pages) {
+            pages = 0;
+        }
+    } else if (pages) {
+        z->n++;
+    }
+    if (pages) {
+        z->range[at].page = z->start >> 12;
+        z->range[at].pages = pages;
+    }
+    z->start = z->end = 0;
+}
+
+static void hv_zeroed_add(HvZeroed *z, uint64_t gpa, uint64_t bytes)
+{
+    if (gpa != z->end || z->start == z->end) {
+        hv_zeroed_done(z);
+        z->start = gpa;
+    }
+    z->end = gpa + bytes;
+}
+
+/* Which pages have been used, asked for in pieces on several cores: macOS takes a quarter of a microsecond a page. */
+#define HV_ZEROED_PIECE (32 * MiB)
+
+typedef struct HvZeroedAsk {
+    mach_vm_address_t host;
+    uint64_t pages, page, each; /* how many, their size, how many in a piece */
+    int *state;
+    int failed;
+} HvZeroedAsk;
+
+static void hv_zeroed_ask(void *opaque, size_t piece)
+{
+    HvZeroedAsk *q = opaque;
+    uint64_t first = piece * q->each, n = MIN(q->each, q->pages - first);
+    mach_vm_size_t got = n;
+
+    if (mach_vm_page_range_query(mach_task_self(), q->host + first * q->page,
+                                 n * q->page,
+                                 (mach_vm_address_t)(q->state + first),
+                                 &got) != KERN_SUCCESS || got != n) {
+        qatomic_set(&q->failed, 1);
+    }
+}
+
+static bool hv_zeroed_in(Int128 start, Int128 len, const MemoryRegion *mr,
+                         hwaddr offset, void *opaque)
+{
+    const uint64_t page = qemu_real_host_page_size(), chunk = 1 * GiB / page;
+    HvZeroed *z = opaque;
+    uint64_t gpa = int128_get64(start), left = int128_get64(len), skip;
+    uint8_t *host;
+    g_autofree int *state = NULL;
+
+    if (mr != current_machine->ram) {
+        return false;
+    }
+    host = (uint8_t *)memory_region_get_ram_ptr(current_machine->ram) + offset;
+    if (gpa < 1 * MiB) { /* the old PC's own places */
+        skip = MIN(1 * MiB - gpa, left);
+        gpa += skip, host += skip, left -= skip;
+    }
+    skip = MIN(-(uintptr_t)host & (page - 1), left);
+    gpa += skip, host += skip, left -= skip;
+    if (gpa & 4095) {
+        return false;
+    }
+    state = g_new(int, chunk);
+    while (left >= page) {
+        mach_vm_address_t at = (mach_vm_address_t)host;
+        mach_vm_size_t size = 0, n = MIN(left / page, chunk);
+        vm_region_extended_info_data_t info;
+        mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+        mach_port_t object = MACH_PORT_NULL;
+
+        if (mach_vm_region(mach_task_self(), &at, &size,
+                           VM_REGION_EXTENDED_INFO, (vm_region_info_t)&info,
+                           &count, &object) != KERN_SUCCESS ||
+            at > (mach_vm_address_t)host) {
+            break;
+        }
+        n = MIN(n, (at + size - (mach_vm_address_t)host) / page);
+        if (!n) {
+            break;
+        }
+        if (info.external_pager) {
+            /* a file's pages come back from the file */
+        } else if (!info.pages_resident && !info.pages_swapped_out) {
+            hv_zeroed_add(z, gpa, n * page); /* nothing here has been used */
+        } else {
+            HvZeroedAsk q = {
+                .host = (mach_vm_address_t)host, .pages = n, .page = page,
+                .each = HV_ZEROED_PIECE / page, .state = state,
+            };
+
+            dispatch_apply_f(DIV_ROUND_UP(n, q.each),
+                             dispatch_get_global_queue(
+                                 QOS_CLASS_USER_INTERACTIVE, 0),
+                             &q, hv_zeroed_ask);
+            if (q.failed) {
+                break;
+            }
+            for (uint64_t i = 0; i < n; i++) {
+                if (!(state[i] & (VM_PAGE_QUERY_PAGE_PRESENT |
+                                  VM_PAGE_QUERY_PAGE_PAGED_OUT))) {
+                    hv_zeroed_add(z, gpa + i * page, page);
+                }
+            }
+        }
+        gpa += n * page, host += n * page, left -= n * page;
+    }
+    return false;
+}
+
+static uint64_t hv_boot_zeroed(uint64_t gpa)
+{
+    g_autofree HvZeroed *z = g_new0(HvZeroed, 1);
+    uint64_t out[512] = { 0 }, told = 0;
+    int64_t t = g_get_monotonic_time();
+
+    WITH_RCU_READ_LOCK_GUARD() {
+        flatview_for_each_range(address_space_to_flatview(&address_space_memory),
+                                hv_zeroed_in, z);
+    }
+    hv_zeroed_done(z);
+    out[0] = z->n;
+    for (unsigned int i = 0; i < z->n; i++) {
+        out[1 + 2 * i] = cpu_to_le64(z->range[i].page);
+        out[2 + 2 * i] = cpu_to_le64(z->range[i].pages);
+        told += z->range[i].pages << 12;
+    }
+    if (address_space_write(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED,
+                            out, sizeof(out)) != MEMTX_OK) {
+        return HV_STATUS_INVALID_PARAMETER;
+    }
+    info_report("Hyper-V: %" PRIu64 " MB of memory are still zero, %" PRIu64
+                " MB of that reported in %u ranges, in %.1f ms",
+                z->found / MiB, told / MiB, z->n,
+                (g_get_monotonic_time() - t) / 1000.0);
+    return HV_STATUS_SUCCESS;
+}
+#endif
+
 void helper_hv_vmcall(CPUX86State *env)
 {
     X86CPU *cpu = env_archcpu(env);
@@ -867,6 +1088,38 @@ void helper_hv_vmcall(CPUX86State *env)
             tlb_flush_all_cpus_synced(cs);
             result = ((uint64_t)rep_count << 32) | HV_STATUS_SUCCESS;
             break;
+#ifdef CONFIG_DARWIN
+        case HVCALL_EXT_QUERY_CAPABILITIES:
+        case HVCALL_EXT_GET_BOOT_ZEROED_MEMORY:
+        {
+            uint64_t out = ((uint64_t)(uint32_t)env->regs[R_EDI] << 32) |
+                           (uint32_t)env->regs[R_ESI];
+            uint64_t can = cpu_to_le64(HV_EXT_CAPABILITY_BOOT_ZEROED_MEMORY);
+
+            if (!tcg_hv_boot_zeroed()) {
+                result = HV_STATUS_INVALID_HYPERCALL_CODE;
+                break;
+            }
+#ifdef TARGET_X86_64
+            if (long_mode) {
+                out = env->regs[8];
+            }
+#endif
+            if (fast || rep_count != 0 || rep_start != 0 || var_head != 0) {
+                result = HV_STATUS_INVALID_HYPERCALL_INPUT;
+            } else if (out & (code == HVCALL_EXT_QUERY_CAPABILITIES ? 7 : 4095)) {
+                result = HV_STATUS_INVALID_ALIGNMENT;
+            } else if (code == HVCALL_EXT_GET_BOOT_ZEROED_MEMORY) {
+                result = hv_boot_zeroed(out);
+            } else {
+                result = address_space_write(&address_space_memory, out,
+                                             MEMTXATTRS_UNSPECIFIED,
+                                             &can, sizeof(can)) == MEMTX_OK ?
+                         HV_STATUS_SUCCESS : HV_STATUS_INVALID_PARAMETER;
+            }
+            break;
+        }
+#endif
         default:
             result = HV_STATUS_INVALID_HYPERCALL_CODE;
             break;

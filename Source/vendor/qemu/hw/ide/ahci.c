@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * QEMU AHCI Emulation
  *
@@ -1712,6 +1713,26 @@ void ahci_reset(AHCIState *s)
      * We set HOST_CAP_AHCI so we must enable AHCI at reset.
      */
     s->control_regs.ghc = HOST_CTL_AHCI_EN;
+
+    /*
+     * Offer only the ports that have a drive: a driver waits for a device on
+     * every port it is told of (Windows' about a third of a second, before it
+     * starts the next controller), and drives can't be added while the machine
+     * runs. VAG_SATA_PORTS=all offers all of them, as before.
+     */
+    s->control_regs.impl = (1U << s->ports) - 1;
+    if (g_strcmp0(getenv("VAG_SATA_PORTS"), "all")) {
+        uint32_t used = 0;
+
+        for (i = 0; i < s->ports; i++) {
+            if (s->dev[i].port.ifs[0].blk) {
+                used |= 1U << i;
+            }
+        }
+        if (used) {
+            s->control_regs.impl = used;
+        }
+    }
 
     for (i = 0; i < s->ports; i++) {
         pr = &s->dev[i].port_regs;

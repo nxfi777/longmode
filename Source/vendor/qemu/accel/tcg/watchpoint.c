@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * CPU watchpoints
  *
@@ -77,7 +78,15 @@ void cpu_check_watchpoint(CPUState *cpu, vaddr addr, vaddr len,
          * We re-entered the check after replacing the TB.
          * Now raise the debug interrupt so that it will
          * trigger after the current instruction.
+         * A processor's own debug registers report every
+         * one that the instruction meets.
          */
+        QTAILQ_FOREACH(wp, &cpu->watchpoints, entry) {
+            if ((wp->flags & BP_CPU) && (wp->flags & flags) &&
+                watchpoint_address_matches(wp, addr, len)) {
+                wp->flags |= (wp->flags & flags) << BP_HIT_SHIFT;
+            }
+        }
         bql_lock();
         cpu_interrupt(cpu, CPU_INTERRUPT_DEBUG);
         bql_unlock();

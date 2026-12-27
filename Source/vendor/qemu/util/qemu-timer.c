@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * QEMU System Emulator
  *
@@ -326,6 +327,59 @@ int qemu_timeout_ns_to_ms(int64_t ns)
 /* qemu implementation of g_poll which uses a nanosecond timeout but is
  * otherwise identical to g_poll
  */
+#ifdef __APPLE__
+#include <sys/event.h>
+#define EXACT_BELOW (100 * SCALE_MS)
+static int exact_waits = 1;
+static void __attribute__((constructor)) exact_waits_init(void)
+{
+    const char *s = getenv("VAG_TIMER_WAIT");
+    exact_waits = !s || strcmp(s, "0");
+}
+/*
+ * macOS ends every timed wait of an ordinary thread late, by up to a quarter of its length, to do the work of several timers at once. A timer of
+ * the kernel that is marked as critical is exact. So the wait has no time of its own: the descriptor of a queue with such a timer is waited for
+ * with the others. One queue for each thread that waits. False: couldn't, wait as usual.
+ */
+static bool poll_with_clock(GPollFD *fds, guint nfds, int64_t timeout, int *ret)
+{
+    static __thread int clock = -1;
+    static __thread bool running; /* the last wait's timer: it has to go, or it ends this wait */
+    struct kevent64_s e[2];
+    GPollFD few[64], *all = nfds < ARRAY_SIZE(few) ? few : g_new(GPollFD, nfds + 1);
+
+    if (clock == -1) {
+        clock = qatomic_read(&exact_waits) ? kqueue() : -2;
+        if (clock >= 0) {
+            qemu_set_cloexec(clock);
+        } else {
+            clock = -2;
+        }
+    }
+    EV_SET64(&e[0], 1, EVFILT_TIMER, EV_DELETE, 0, 0, 0, 0, 0);
+    EV_SET64(&e[1], 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, timeout, 0, 0, 0);
+    bool set = clock >= 0 && !kevent64(clock, running ? e : e + 1, running ? 2 : 1, NULL, 0, 0, NULL);
+    if (set) {
+        running = true;
+        memcpy(all, fds, nfds * sizeof(*fds));
+        all[nfds] = (GPollFD){ .fd = clock, .events = G_IO_IN };
+        *ret = g_poll(all, nfds + 1, -1);
+        for (guint i = 0; i < nfds; i++) {
+            fds[i].revents = *ret > 0 ? all[i].revents : 0;
+        }
+        if (*ret > 0 && all[nfds].revents) {
+            struct timespec none = { 0 };
+            running = kevent64(clock, NULL, 0, e, 1, 0, &none) != 1;
+            --*ret;
+        }
+    }
+    if (all != few) {
+        g_free(all);
+    }
+    return set;
+}
+#endif
+
 int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
 {
 #ifdef CONFIG_PPOLL
@@ -356,6 +410,10 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
      * g_poll(fds, nfds, 0) for exact POLL* revents semantics. Timeouts >= 5 ms
      * go through g_poll() so macOS timer coalescing stays active at idle.
      */
+    int done;
+    if (timeout > 0 && timeout < EXACT_BELOW && poll_with_clock(fds, nfds, timeout, &done)) {
+        return done;
+    }
     if (timeout > 0 && timeout < 5 * SCALE_MS) {
         fd_set rfds, wfds, efds;
         int maxfd = -1;

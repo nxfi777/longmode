@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * i386 virtual CPU header
  *
@@ -2776,6 +2777,12 @@ uint32_t cpu_x86_virtual_addr_width(CPUX86State *env);
 void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
                    uint32_t *eax, uint32_t *ebx,
                    uint32_t *ecx, uint32_t *edx);
+#ifndef CONFIG_USER_ONLY
+/* misc_helper.c: may Windows ask which memory is still zero? */
+bool tcg_hv_boot_zeroed(void);
+/* and may its idle processors sleep in Hyper-V's guest idle register? */
+bool tcg_hv_guest_idle(void);
+#endif
 void cpu_clear_apic_feature(CPUX86State *env);
 void cpu_set_apic_feature(CPUX86State *env);
 void host_cpuid(uint32_t function, uint32_t count,

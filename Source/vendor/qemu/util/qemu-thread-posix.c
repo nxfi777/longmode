@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * Wrappers around mutex/cond/thread functions
  *
@@ -388,8 +389,7 @@ typedef struct {
 #ifdef __APPLE__
 static bool qemu_thread_is_background_helper(const char *name)
 {
-    return strcmp(name, "worker") == 0 ||
-           strcmp(name, "call_rcu") == 0 ||
+    return strcmp(name, "call_rcu") == 0 ||
            strcmp(name, "IO mon_iothread") == 0 ||
            strcmp(name, "mon_iothread") == 0 ||
            strncmp(name, "vfs-req-", 8) == 0;
@@ -406,8 +406,16 @@ static void *qemu_thread_start(void *args)
     if (qemu_thread_args->name) {
         qemu_thread_set_name(qemu_thread_args->name);
 #ifdef __APPLE__
-        if (qemu_thread_is_background_helper(qemu_thread_args->name)) {
+        /*
+         * "worker" is the thread pool: it reads and writes the guest's disks while a vCPU waits. In the utility class, behind every other program's
+         * threads and with macOS holding back its disk access, one read took up to 0.7 s on a busy Mac. VAG_IO_QOS=utility brings that back.
+         */
+        const char *io = getenv("VAG_IO_QOS");
+        bool worker = strcmp(qemu_thread_args->name, "worker") == 0;
+        if (qemu_thread_is_background_helper(qemu_thread_args->name) || (worker && io && strcmp(io, "utility") == 0)) {
             pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        } else if (worker) {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
         }
 #endif
     }

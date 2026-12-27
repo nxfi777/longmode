@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * hvdbt: run a guest's 64-bit code, and its flat 32-bit user code, in Source/Engine, the x86 translator inside a Hypervisor.framework VM, with TCG as its other half.
  *
@@ -2148,7 +2149,8 @@ static void hvdbt_get_state(CPUState *cs)
     env->segs[R_GS].base = lma ? s.gs_base : (uint32_t)s.gs_base;
     env->xcr0 = s.xcr0;
     x86_update_hflags(env);
-    env->hflags = (env->hflags & ~(HF_INHIBIT_IRQ_MASK | HF_SMAP_MASK | HF_UMIP_MASK)) |
+    /* TCG adds TF, IOPL and VM from eflags itself. In hflags they would outlive a change there. */
+    env->hflags = (env->hflags & ~(HF_INHIBIT_IRQ_MASK | HF_SMAP_MASK | HF_UMIP_MASK | HF_TF_MASK | HF_IOPL_MASK | HF_VM_MASK)) |
         (s.irq_shadow ? HF_INHIBIT_IRQ_MASK : 0) |
         (((s.cr4 & CR4_SMAP_MASK) && (env->features[FEAT_7_0_EBX] & CPUID_7_0_EBX_SMAP)) ? HF_SMAP_MASK : 0) |
         (((s.cr4 & CR4_UMIP_MASK) && (env->features[FEAT_7_0_ECX] & CPUID_7_0_ECX_UMIP)) ? HF_UMIP_MASK : 0);
@@ -2607,12 +2609,35 @@ static bool hvdbt_legacy32_enabled(void)
     return enabled != 0;
 }
 
+/*
+ * The engine does the debug registers and the trap flag of a 64-bit guest's programs itself (Monitor/debug.c). Breakpoints
+ * on ports and on kernel addresses stay here, and so does the trap flag in ring 0. VAG_DEBUG_REGS=0: all of it does.
+ */
+#define HVDBT_DEBUG_ADDRESS_END (1ULL << 47)
+static bool hvdbt_engine_debugs(CPUX86State *env)
+{
+    static int on = -1;
+
+    if (unlikely(on < 0)) {
+        const char *s = getenv("VAG_DEBUG_REGS");
+        on = !(s && !strcmp(s, "0"));
+    }
+    return on && (env->hflags & HF_LMA_MASK);
+}
+
 static bool hvdbt_has_active_debugger(CPUState *cs)
 {
     CPUX86State *env = cpu_env(cs);
-    if (cpu_single_stepping(cs) || !QTAILQ_EMPTY(&cs->watchpoints) ||
-        (env->hflags & HF_IOBPT_MASK)) {
+    bool engine_debugs = hvdbt_engine_debugs(env);
+    CPUWatchpoint *wp;
+
+    if (cpu_single_stepping(cs) || (env->hflags & HF_IOBPT_MASK)) {
         return true;
+    }
+    QTAILQ_FOREACH(wp, &cs->watchpoints, entry) {
+        if (!engine_debugs || !(wp->flags & BP_CPU) || wp->vaddr >= HVDBT_DEBUG_ADDRESS_END) {
+            return true;
+        }
     }
     if (QTAILQ_EMPTY(&cs->breakpoints)) {
         return false;
@@ -2622,6 +2647,9 @@ static bool hvdbt_has_active_debugger(CPUState *cs)
     QTAILQ_FOREACH(bp, &cs->breakpoints, entry) {
         if (!(bp->flags & BP_CPU)) {
             return true; /* GDB or non-CPU breakpoint always stays on TCG */
+        }
+        if (engine_debugs && bp->pc < HVDBT_DEBUG_ADDRESS_END) {
+            continue;
         }
         /* Guest DR0..3 execution breakpoint: only refuse HVDBT if the target page
          * is mapped in the current page tables (32-bit Windows can leave DR7 enabled
@@ -2633,6 +2661,46 @@ static bool hvdbt_has_active_debugger(CPUState *cs)
         }
     }
     return false;
+}
+
+/*
+ * The time before the kernel is mostly Windows' boot manager and its loader: unpacking, hashes, signatures, the file
+ * system, all of it ordinary 64-bit code. The engine can run that, and the firmware's services that it calls, so it
+ * takes over at the boot manager's first instruction. Windows links that program to 256 MB and the firmware loads it
+ * there. Any other loader stays on TCG until the kernel, as does this one with VAG_EARLY=0.
+ */
+#define WINDOWS_BOOT_MANAGER 0x10000000u
+static bool hvdbt_boot_manager(CPUState *cs, vaddr pc, uint32_t flags)
+{
+    static int on = -1;
+    uint8_t head[64], pe[96];
+
+    if (pc - WINDOWS_BOOT_MANAGER >= 0x1000000 || !(flags & HF_CS64_MASK) || !(cpu_env(cs)->cr[0] & CR0_PG_MASK)) {
+        return false;
+    }
+    if (on < 0) {
+        const char *s = getenv("VAG_EARLY");
+        on = !(s && !strcmp(s, "0"));
+    }
+    if (!on || cpu_memory_rw_debug(cs, WINDOWS_BOOT_MANAGER, head, sizeof(head), false) || lduw_le_p(head) != 0x5A4D ||
+        ldl_le_p(head + 0x3C) > 0x1000 ||
+        cpu_memory_rw_debug(cs, WINDOWS_BOOT_MANAGER + ldl_le_p(head + 0x3C), pe, sizeof(pe), false)) {
+        return false;
+    }
+    return ldl_le_p(pe) == 0x4550 && lduw_le_p(pe + 4) == 0x8664 && pc - WINDOWS_BOOT_MANAGER < ldl_le_p(pe + 0x50);
+}
+
+/*
+ * Windows' boot loader makes its last calls to the hypervisor through a page that is already mapped where the kernel
+ * will be. That is not the kernel starting: the loader goes on below, and it is QEMU that has the answers.
+ */
+static bool hvdbt_in_hypercall_page(CPUState *cs, vaddr pc)
+{
+    uint64_t msr = cpu_env(cs)->msr_hv_hypercall;
+    TranslateForDebugResult page;
+
+    return (msr & 1) && cpu_translate_for_debug(cs, pc, &page) &&
+           !((page.physaddr ^ msr) & TARGET_PAGE_MASK);
 }
 
 static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
@@ -2665,8 +2733,13 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
                           (env->cr[0] & CR0_PE_MASK) &&
                           (env->cr[0] & CR0_PG_MASK);
     bool early_ready = (int64_t)pc < 0 ||
-                       (legacy32_enabled && legacy32_paged && (uint32_t)pc >= 0x80000000u);
+                       (legacy32_enabled && legacy32_paged && (uint32_t)pc >= 0x80000000u) ||
+                       (!cs->cpu_index && (!cpu->engine || cpu->until_kernel) && hvdbt_boot_manager(cs, pc, flags));
     if (!cpu->engine && (!early_ready || (cs->cpu_index && !__atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE)))) {
+        cpu->tcg_ran = true;
+        return false;
+    }
+    if (!cpu->engine && !cs->cpu_index && hvdbt_in_hypercall_page(cs, pc)) {
         cpu->tcg_ran = true;
         return false;
     }
@@ -2729,12 +2802,14 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
         /* said above */
     } else if (flags & HF_SMM_MASK) {
         snprintf(why, sizeof why, "refused: SMM");
-    } else if (flags & TF_MASK) {
+    } else if ((flags & TF_MASK) && !((flags & HF_CPL_MASK) == 3 && hvdbt_engine_debugs(env))) {
         snprintf(why, sizeof why, "refused: TF set");
     } else if (env->cr[4] & ~ENGINE_CR4) {
         snprintf(why, sizeof why, "refused: CR4 bits 0x%" PRIx64, (uint64_t)env->cr[4] & ~ENGINE_CR4);
     } else if (hvdbt_has_active_debugger(cs)) {
         snprintf(why, sizeof why, "refused: debugger attached");
+    } else if (env->hflags2 & HF2_NMI_MASK) { /* the iret at the end of its handler has to be done here: it lets the next one in */
+        snprintf(why, sizeof why, "refused: in a non-maskable interrupt");
     }
     ok = !why[0];
     if (!ok) {
@@ -3026,6 +3101,11 @@ static void hvdbt_prepare_step(CPUState *cs)
                     bool consecutive_unimpl = probe.lookahead_unsupported > 0;
                     bool tight_loop = probe.tight_loop_backedge;
 
+                    if (hvdbt_engine_debugs(env) &&
+                        ((env->dr[7] & 0xff) || (env->eflags & TF_MASK))) {
+                        /* The engine is the one that is exact about debug events, round by round. */
+                        consecutive_unimpl = tight_loop = false;
+                    }
                     if (consecutive_unimpl) {
                         cpu->stat_lookahead_dense++;
                     }

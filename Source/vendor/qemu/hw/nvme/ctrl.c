@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * QEMU NVM Express Controller
  *
@@ -1597,7 +1598,9 @@ static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
     QTAILQ_REMOVE(&req->sq->out_req_list, req, entry);
     QTAILQ_INSERT_TAIL(&cq->req_list, req, entry);
 
-    qemu_bh_schedule(cq->bh);
+    if (!cq->direct) {
+        qemu_bh_schedule(cq->bh);
+    }
 }
 
 static void nvme_process_aers(void *opaque)
@@ -8547,6 +8550,56 @@ static uint64_t nvme_mmio_read(void *opaque, hwaddr addr, unsigned size)
     return ldn_le_p(ptr + addr, size);
 }
 
+/*
+ * The guest's processor starts what it has just put into an I/O queue itself, rather than waking the main loop for it. If the data is at hand
+ * (raw_read_cached()) the request is over before the guest goes on, and its completion is posted and signalled right here, too: no other thread
+ * takes part. Whatever has to wait goes on in the main loop as usual. VAG_NVME_DIRECT=0 leaves it all to the main loop.
+ *
+ * No drive is that quick, and Windows counts on it: a thread that reads one block after the other then never waits, so it never gives up its
+ * processor, and each finished read gives it a fresh time slice. Another thread that is ready to run on the same processor can be left standing
+ * for seconds. So a queue that has been answered here for NVME_DIRECT_MAX_NS without a pause sends one completion through the main loop, which
+ * leaves the processor free for the time a quick drive would take. VAG_NVME_REST=N sets that time in microseconds, 0 turns it off.
+ */
+#define NVME_DIRECT_MAX_NS  (3 * SCALE_MS)
+#define NVME_DIRECT_GAP_NS  (50 * SCALE_US)
+
+static bool nvme_process_sq_direct(NvmeSQueue *sq)
+{
+    static int on = -1;
+    static int64_t rest;
+    NvmeCQueue *cq = sq->ctrl->cq[sq->cqid];
+    int64_t now;
+
+    if (on < 0) {
+        const char *us = getenv("VAG_NVME_REST");
+
+        rest = us ? g_ascii_strtoll(us, NULL, 10) * SCALE_US : NVME_DIRECT_MAX_NS;
+        on = g_strcmp0(getenv("VAG_NVME_DIRECT"), "0") != 0;
+    }
+    if (!on || !sq->sqid || cq->direct) {
+        return false;
+    }
+    now = get_clock();
+    if (now - cq->direct_last > NVME_DIRECT_GAP_NS) {
+        cq->direct_since = now;
+    }
+    cq->direct = true;
+    blk_aio_direct_begin();
+    nvme_process_sq(sq);
+    blk_aio_direct_end();
+    cq->direct = false;
+    if (!QTAILQ_EMPTY(&cq->req_list)) {
+        if (rest && now - cq->direct_since > rest) {
+            cq->direct_since = now;
+            qemu_bh_schedule(cq->bh);
+        } else {
+            nvme_post_cqes(cq);
+        }
+    }
+    cq->direct_last = get_clock();
+    return true;
+}
+
 static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
 {
     PCIDevice *pci = PCI_DEVICE(n);
@@ -8689,7 +8742,9 @@ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
             stl_le_pci_dma(pci, sq->db_addr, sq->tail, MEMTXATTRS_UNSPECIFIED);
         }
 
-        qemu_bh_schedule(sq->bh);
+        if (!nvme_process_sq_direct(sq)) {
+            qemu_bh_schedule(sq->bh);
+        }
     }
 }
 

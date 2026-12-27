@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * TCG specific prototypes for helpers
  *
@@ -115,6 +116,8 @@ void do_smm_enter(X86CPU *cpu);
 
 /* system/bpt_helper.c */
 bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update);
+target_ulong hw_watchpoint_hits(CPUX86State *env);
+void hw_watchpoint_forget(CPUX86State *env);
 
 /*
  * Do the tasks usually performed by gen_eob().  Callers of this function

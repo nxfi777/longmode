@@ -1,3 +1,4 @@
+/* Changed for Longmode in December 2026, see Source/vendor/QEMU_CHANGES.md. Written with AI: never send this to the QEMU project. */
 /*
  * QEMU System Emulator
  *
@@ -80,6 +81,7 @@
 #include "qemu/log.h"
 #include "system/blockdev.h"
 #include "hw/block/block.h"
+#include "block/raw-aio.h"
 #include "hw/i386/x86.h"
 #include "hw/i386/pc.h"
 #include "migration/cpr.h"
@@ -2875,6 +2877,9 @@ void qemu_init(int argc, char **argv)
     bool userconfig = true;
     FILE *vmstate_dump_file = NULL;
 
+#ifndef _WIN32
+    raw_boot_reads = true;
+#endif
     qemu_add_opts(&qemu_drive_opts);
     qemu_add_drive_opts(&qemu_legacy_drive_opts);
     qemu_add_drive_opts(&qemu_common_drive_opts);
