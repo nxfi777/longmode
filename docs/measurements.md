@@ -23,6 +23,19 @@ A start counts from the moment QEMU runs until Windows creates the Start menu's 
 
 The engine can also be told to keep less translated code and so use less of the Mac's memory. There the original has to throw its translations away and begin again, so the difference is larger: 33.0 s before and 12.2 s with Longmode until the Start menu.
 
+### What a first start waits for
+
+With Longmode's engine, on an external USB SSD. For the second column the program's files were read into memory before its first start, so what is left has nothing to do with the drive. The last column is what the engine's own counters say about the first start.
+
+| | First start, from the drive | First start, files already in memory | Opened again | Translating new code |
+|---|---|---|---|---|
+| x64dbg | 2.3 s (1.9 and 2.7) | 1.3 s (1.1 to 1.5) | 0.8 s (0.6 to 1.3) | 0.26 s |
+| System Informer | 4.3 s (3.3 and 5.2) | 0.8 s (0.5 to 1.3) | 0.2 s (0.1 to 0.2) | 0.13 s |
+| WinDbg | 5.4 s (4.3 and 6.5) | 3.5 s (2.7 to 4.3) | 2.4 s (1.9 to 3.0) | 0.94 s |
+| Edge | 1.0 s (0.5 and 1.5) | 0.9 s (0.5 to 1.6) | 0.4 s (0.3 to 0.4) | 0.49 s |
+
+Means of two, three, three and two runs. The Mac had other work at the time, so the values are rough. Translating is added up over all processors and up to about four seconds longer than the start itself, so on the clock it is less. It is the most that translations saved on disk could win.
+
 ## Debugging
 
 "Before" is not the original here. It is an early build of ours that still had the original's way of handling breakpoints, because the original itself could end the virtual machine in this test.

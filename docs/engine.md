@@ -54,6 +54,8 @@ Source/HybridHypervisor/Tests/show-translation.sh sum.s
 
 **Code that changes.** Every page that translated code came from is watched. When its contents or its place in memory change, all blocks from it are thrown away, on all processors. This is the part where a mistake is hardest to see: old code runs on, and usually nothing happens. We found and closed nine ways in which it could.
 
+**Nothing is saved to disk.** Translated code stays in memory for as long as the virtual machine runs, also while it is paused, and is gone when Windows shuts down. Saving it would win less than it seems. [For the first start of x64dbg, System Informer and WinDbg](measurements.md#what-a-first-start-waits-for), translating took 0.1 to 0.9 seconds, added up over all processors. Waiting for an external drive took 1 to 3.5. And after each restart Windows loads its code at other addresses, so every saved block would have to be found, checked and adjusted before it could run.
+
 ## Stopping in the right place
 
 A debugger wants to see x64, never Arm. For every block the engine keeps a list of which Arm instruction belongs to which x64 instruction. After an interrupt or a fault in the middle of a block, the monitor looks the place up, puts the x64 registers and flags together and hands them to Windows. Afterwards the program goes on in the middle of the same block.
