@@ -689,7 +689,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             if (!appSupport) {
                 appSupport = [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"] isDirectory:YES];
             }
-            dir = [[appSupport URLByAppendingPathComponent:@"Virtual Aero Glass" isDirectory:YES]
+            dir = [[appSupport URLByAppendingPathComponent:@"Longmode" isDirectory:YES]
                    URLByAppendingPathComponent:@"UpdatesCache" isDirectory:YES];
         }
     }

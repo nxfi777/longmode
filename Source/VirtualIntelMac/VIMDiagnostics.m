@@ -123,7 +123,7 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
 @implementation VIMDiagnostics
 + (void)exportFromWindow:(NSWindow *)window {
     NSSavePanel *panel=[NSSavePanel savePanel];panel.title=VIMLocalized(@"diagnostics.export-diagnostics", @"Export Diagnostics");
-    panel.nameFieldStringValue=@"Virtual Aero Glass Diagnostics.zip";
+    panel.nameFieldStringValue=@"Longmode Diagnostics.zip";
     panel.message=VIMLocalized(@"diagnostics.includes-app-and-virtual-mac-configuration-summaries-and-recent-logs", @"Includes app and virtual machine configuration summaries and recent logs. Review the archive before sharing it.");
     panel.allowedContentTypes=@[UTTypeZIP];panel.canCreateDirectories=YES;
     NSURL *library=VIMLibraryLocation.machinesURL;
@@ -171,7 +171,7 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
 + (BOOL)writeArchiveToURL:(NSURL *)destination library:(NSURL *)library machines:(NSArray<NSURL *> *)known error:(NSError **)outError {
             NSFileManager *fm=NSFileManager.defaultManager;NSError *error=nil;
             NSURL *temporary=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString] isDirectory:YES];
-            NSURL *folder=[temporary URLByAppendingPathComponent:@"Virtual Aero Glass Diagnostics" isDirectory:YES];
+            NSURL *folder=[temporary URLByAppendingPathComponent:@"Longmode Diagnostics" isDirectory:YES];
             if([fm createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:&error]) {
                 NSDictionary *info=NSBundle.mainBundle.infoDictionary;
 #if defined(__arm64__)

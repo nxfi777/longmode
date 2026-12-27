@@ -308,7 +308,7 @@ static NSURL *VIMResolveMoveDestinationDirectory(NSURL *chosen) {
     if(self.view.window.toolbar)return;
     NSToolbar *toolbar=[[NSToolbar alloc] initWithIdentifier:@"VIMLibraryToolbar"];
     toolbar.delegate=self;toolbar.displayMode=NSToolbarDisplayModeIconOnly;
-    self.view.window.title=@"Virtual Aero Glass";self.view.window.titleVisibility=NSWindowTitleVisible;
+    self.view.window.title=@"Longmode";self.view.window.titleVisibility=NSWindowTitleVisible;
     self.view.window.toolbar=toolbar;VIMApplyToolbarAppearance(self.view.window);
     self.view.window.tabbingMode=NSWindowTabbingModeDisallowed;
     [self sizeLibraryWindow];
@@ -981,7 +981,7 @@ static NSURL *VIMResolveMoveDestinationDirectory(NSURL *chosen) {
         if(lock<0||fstat(lock,&info)||!S_ISREG(info.st_mode)||info.st_nlink!=1||flock(lock,LOCK_EX|LOCK_NB)) {
             if(lock>=0)close(lock);
             NSAlert *busy=[NSAlert new];busy.messageText=VIMLocalized(@"library.this-mac-can-t-be-deleted-right-now", @"This virtual machine can’t be deleted right now");
-            busy.informativeText=VIMLocalized(@"library.shut-down-the-virtual-mac-and-close-any-other-virtual", @"Shut down the virtual machine and close any other Virtual Aero Glass session using it, then try again.");
+            busy.informativeText=VIMLocalized(@"library.shut-down-the-virtual-mac-and-close-any-other-virtual", @"Shut down the virtual machine and close any other Longmode session using it, then try again.");
             [busy addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];VIMPresentAlert(busy,self.view.window,nil);return;
         }
         VIMMachine *current=[VIMMachine loadURL:machine.URL error:nil];

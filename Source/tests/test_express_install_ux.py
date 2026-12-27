@@ -1522,7 +1522,7 @@ class ExpressInstallUXPythonParityTests(unittest.TestCase):
             )
 
             # Use real cached Win7 SP1 x64 MSUs if present on this machine, otherwise synthetic MSU.
-            cache_dir = Path.home() / "Library/Application Support/Virtual Aero Glass/UpdatesCache"
+            cache_dir = Path.home() / "Library/Application Support/Longmode/UpdatesCache"
             real_entries = vag_create.matching_updates_for_guest("win7", "x64", 7601)
             real_staged = []
             for entry in real_entries:

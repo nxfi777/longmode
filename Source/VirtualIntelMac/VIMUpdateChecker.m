@@ -12,7 +12,6 @@
 
 extern char **environ;
 
-static NSString * const VIMDefaultUpdateRepository = @"HongyuS/VirtualAeroGlassOnAppleSilicon";
 static NSString * const VIMGitHubAPIVersion = @"2022-11-28";
 static NSString * const VIMUpdateDefaultsETagKey = @"VIMUpdateLatestETag";
 static NSString * const VIMUpdateDefaultsCachedBodyKey = @"VIMUpdateLatestCachedJSON";
@@ -30,9 +29,9 @@ static NSString *VIMShellSingleQuote(NSString *path) {
     return [NSString stringWithFormat:@"'%@'", escaped];
 }
 
-static NSString *VIMUpdateRepository(void) {
+static NSString * _Nullable VIMUpdateRepository(void) {
     NSString *configured = [NSBundle.mainBundle objectForInfoDictionaryKey:@"VIMUpdateRepository"];
-    return [configured isKindOfClass:NSString.class] && [configured length] ? configured : VIMDefaultUpdateRepository;
+    return [configured isKindOfClass:NSString.class] && [configured length] ? configured : nil;
 }
 
 static NSURL *VIMUpdateReleasePageURL(void) {
@@ -640,7 +639,10 @@ static NSURL *VIMUpdateAPIURL(void) {
     [self checkManually:NO];
 }
 
++ (BOOL)available { return VIMUpdateRepository() != nil; }
+
 - (void)checkManually:(BOOL)manual {
+    if (!VIMUpdateChecker.available) return;
     NSAssert(NSThread.isMainThread, @"Update state belongs to the main thread");
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     BOOL channelRefresh = self.channelRefreshRequested;
@@ -683,7 +685,7 @@ static NSURL *VIMUpdateAPIURL(void) {
         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
     [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
     [request setValue:VIMGitHubAPIVersion forHTTPHeaderField:@"X-GitHub-Api-Version"];
-    [request setValue:@"VirtualAeroGlass-UpdateChecker" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"Longmode-UpdateChecker" forHTTPHeaderField:@"User-Agent"];
 
     NSString *cachedURL = [defaults stringForKey:VIMUpdateDefaultsCachedURLKey];
     NSString *etag = [defaults stringForKey:VIMUpdateDefaultsETagKey];
@@ -789,7 +791,7 @@ static NSURL *VIMUpdateAPIURL(void) {
 
                 if ([self hasCustomShowTitleOverride]) {
                     NSString *detail = [NSString stringWithFormat:
-                        VIMLocalized(@"updatechecker.virtual-intel-mac-is-available-you-re-using", @"Virtual Aero Glass %@ is available. You’re using %@."),
+                        VIMLocalized(@"updatechecker.virtual-intel-mac-is-available-you-re-using", @"Longmode %@ is available. You’re using %@."),
                         version, current];
                     [self showTitle:VIMLocalized(@"updatechecker.a-new-version-is-available", @"A New Version Is Available")
                              detail:detail
@@ -805,7 +807,7 @@ static NSURL *VIMUpdateAPIURL(void) {
                 if (interactive) {
                     [self showTitle:VIMLocalized(@"updatechecker.you-re-up-to-date-2", @"You’re Up to Date")
                              detail:[NSString stringWithFormat:
-                                 VIMLocalized(@"updatechecker.you-re-using-virtual-intel-mac-no-newer-stable-release", @"You’re using Virtual Aero Glass %@."),
+                                 VIMLocalized(@"updatechecker.you-re-using-virtual-intel-mac-no-newer-stable-release", @"You’re using Longmode %@."),
                                  current]
                             release:YES];
                 }
@@ -825,7 +827,7 @@ static NSURL *VIMUpdateAPIURL(void) {
     self.activeZipDownloadURL = nil;
     self.activeManifestURL = nil;
     self.activeSumsURL = nil;
-    self.activeZipAssetName = @"VirtualAeroGlass.zip";
+    self.activeZipAssetName = @"Longmode.zip";
     self.activeZipExpectedSize = 0;
 
     NSString *htmlStr = [release[@"html_url"] isKindOfClass:NSString.class] ? release[@"html_url"] : nil;
@@ -838,7 +840,7 @@ static NSURL *VIMUpdateAPIURL(void) {
         NSString *urlStr = [item[@"browser_download_url"] isKindOfClass:NSString.class] ? item[@"browser_download_url"] : nil;
         NSURL *url = urlStr.length ? [NSURL URLWithString:urlStr] : nil;
         if (!url) continue;
-        if ([name isEqualToString:@"VirtualAeroGlass.zip"] || (!self.activeZipDownloadURL && [name.lowercaseString hasSuffix:@".zip"])) {
+        if ([name isEqualToString:@"Longmode.zip"] || (!self.activeZipDownloadURL && [name.lowercaseString hasSuffix:@".zip"])) {
             self.activeZipDownloadURL = url;
             self.activeZipAssetName = name;
             self.activeZipExpectedSize = [item[@"size"] longLongValue];
@@ -946,7 +948,7 @@ static NSURL *VIMUpdateAPIURL(void) {
 - (void)populateUpdateWindowContentForRelease:(NSDictionary *)release version:(NSString *)version currentVersion:(NSString *)current {
     [self buildUpdateWindowIfNeeded];
     self.windowHeadline.stringValue = [NSString stringWithFormat:
-        VIMLocalized(@"updatechecker.new-version-heading", @"A new version of Virtual Aero Glass (%@) is available!"), version];
+        VIMLocalized(@"updatechecker.new-version-heading", @"A new version of Longmode (%@) is available!"), version];
     NSString *sizeStr = self.activeZipExpectedSize > 0
         ? [NSByteCountFormatter stringFromByteCount:self.activeZipExpectedSize countStyle:NSByteCountFormatterCountStyleFile]
         : VIMLocalized(@"updatechecker.unknown-size", @"Unknown size");
@@ -1087,7 +1089,7 @@ static NSURL *VIMUpdateAPIURL(void) {
     NSURL *sumsFallbackURL = self.activeSumsURL;
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:metaURL cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
-    [req setValue:@"VirtualAeroGlass-UpdateChecker" forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"Longmode-UpdateChecker" forHTTPHeaderField:@"User-Agent"];
 
     [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1117,7 +1119,7 @@ static NSURL *VIMUpdateAPIURL(void) {
                 NSString *minMacOS = [manifest[@"min_macos"] isKindOfClass:NSString.class] ? manifest[@"min_macos"] : nil;
                 if (![VIMUpdateChecker hostMeetsMinimumMacOS:minMacOS]) {
                     [self failDownloadWithMessage:[NSString stringWithFormat:
-                        VIMLocalized(@"updatechecker.requires-newer-macos", @"Virtual Aero Glass %@ requires macOS %@ or later."),
+                        VIMLocalized(@"updatechecker.requires-newer-macos", @"Longmode %@ requires macOS %@ or later."),
                         self.activeVersion ?: @"", minMacOS ?: @""]];
                     return;
                 }
@@ -1154,7 +1156,7 @@ static NSURL *VIMUpdateAPIURL(void) {
     }
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:self.activeZipDownloadURL cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:300];
-    [req setValue:@"VirtualAeroGlass-UpdateChecker" forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"Longmode-UpdateChecker" forHTTPHeaderField:@"User-Agent"];
 
     self.activeExpectedSHA = expectedSHA;
     self.activeExpectedManifestSize = expectedSize;
@@ -1221,7 +1223,7 @@ static NSURL *VIMUpdateAPIURL(void) {
 
     NSFileManager *fm = NSFileManager.defaultManager;
     NSURL *caches = [fm URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
-    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"com.hongyus.virtualaeroglass";
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"dev.longmode.Longmode";
     NSURL *cacheDir = [[caches URLByAppendingPathComponent:bundleID isDirectory:YES] URLByAppendingPathComponent:[@"Updates/" stringByAppendingString:self.activeVersion ?: @"latest"] isDirectory:YES];
     [fm removeItemAtURL:cacheDir error:nil];
     NSError *dirErr = nil;
@@ -1230,7 +1232,7 @@ static NSURL *VIMUpdateAPIURL(void) {
         return;
     }
 
-    NSURL *zipFile = [cacheDir URLByAppendingPathComponent:self.activeZipAssetName ?: @"VirtualAeroGlass.zip"];
+    NSURL *zipFile = [cacheDir URLByAppendingPathComponent:self.activeZipAssetName ?: @"Longmode.zip"];
     NSError *moveErr = nil;
     if (![fm moveItemAtURL:location toURL:zipFile error:&moveErr]) {
         [self failDownloadWithMessage:moveErr.localizedDescription];
@@ -1424,18 +1426,18 @@ static NSURL *VIMUpdateAPIURL(void) {
     if (outNeedsAdmin) *outNeedsAdmin = NO;
     NSString *target = NSBundle.mainBundle.bundlePath;
     if ([target containsString:@"/AppTranslocation/"]) {
-        if (outReason) *outReason = VIMLocalized(@"updatechecker.translocated", @"Move Virtual Aero Glass to Applications before installing updates in-place.");
+        if (outReason) *outReason = VIMLocalized(@"updatechecker.translocated", @"Move Longmode to Applications before installing updates in-place.");
         return NO;
     }
     struct statfs fs;
     if (statfs(target.fileSystemRepresentation, &fs) == 0 && (fs.f_flags & MNT_RDONLY)) {
-        if (outReason) *outReason = VIMLocalized(@"updatechecker.read-only-volume", @"Virtual Aero Glass is running from a read-only disk image. Move it to Applications to update.");
+        if (outReason) *outReason = VIMLocalized(@"updatechecker.read-only-volume", @"Longmode is running from a read-only disk image. Move it to Applications to update.");
         return NO;
     }
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *parent = target.stringByDeletingLastPathComponent;
     if (![fm isWritableFileAtPath:parent] || ![fm isWritableFileAtPath:target]) {
-        if (outReason) *outReason = VIMLocalized(@"updatechecker.not-writable", @"Virtual Aero Glass does not have permission to replace the app at its current location.");
+        if (outReason) *outReason = VIMLocalized(@"updatechecker.not-writable", @"Longmode does not have permission to replace the app at its current location.");
         if (outNeedsAdmin) *outNeedsAdmin = YES;
         return NO;
     }
@@ -1612,7 +1614,7 @@ static NSURL *VIMUpdateAPIURL(void) {
         } else {
             alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@",
                 reason ?: @"",
-                VIMLocalized(@"updatechecker.reveal-verified-hint", @"Reveal the verified new Virtual Aero Glass.app in Finder to replace your existing copy manually.")];
+                VIMLocalized(@"updatechecker.reveal-verified-hint", @"Reveal the verified new Longmode.app in Finder to replace your existing copy manually.")];
             [alert addButtonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder")];
             [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
             VIMPresentAlert(alert, self.updateWindow, ^(NSModalResponse response) {

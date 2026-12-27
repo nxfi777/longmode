@@ -415,7 +415,7 @@ static void VIMD3DMetalPostConfigurationChanged(void) {
         appSupport = [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"]
                                 isDirectory:YES];
     }
-    return [[appSupport URLByAppendingPathComponent:@"Virtual Aero Glass" isDirectory:YES]
+    return [[appSupport URLByAppendingPathComponent:@"Longmode" isDirectory:YES]
             URLByAppendingPathComponent:@"Runtime" isDirectory:YES];
 }
 
@@ -853,7 +853,7 @@ static void VIMD3DMetalPostConfigurationChanged(void) {
 
 + (NSArray<VIMD3DMetalDetectedCandidate *> *)detectLocalInstallations {
     NSMutableArray<NSArray<NSString *> *> *probes = [NSMutableArray new];
-    [probes addObject:@[VIMLocalized(@"d3dmetal.source.managed", @"Virtual Aero Glass Runtime"), [self managedFrameworkURL].path]];
+    [probes addObject:@[VIMLocalized(@"d3dmetal.source.managed", @"Longmode Runtime"), [self managedFrameworkURL].path]];
 
     [probes addObjectsFromArray:@[
         @[VIMLocalized(@"d3dmetal.source.library-frameworks", @"/Library/Frameworks"), @"/Library/Frameworks/D3DMetal.framework"],

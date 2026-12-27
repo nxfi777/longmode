@@ -2504,7 +2504,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     // macOS guests contain their own Rosetta installation. Do not promise
     // compatibility with an unreleased host OS or future Apple silicon.
     NSTextField *intro=Body([NSString stringWithFormat:VIMLocalized(@"vimnewmachinewindow.virtualbuddy-runs-the-apple-silicon-version-of-with-hardware", @"VirtualBuddy runs the Apple silicon version of %@ with hardware acceleration. Intel apps use Rosetta inside the virtual machine, independently of this Mac’s Rosetta installation."),release]);
-    NSTextField *when=Body(VIMLocalized(@"vimnewmachinewindow.continue-with-virtual-intel-mac-for-intel-specific-apps", @"Continue with Virtual Aero Glass for Intel-only apps, OpenGL-based apps, plug-ins, or kernel extensions that can’t run using Rosetta."));
+    NSTextField *when=Body(VIMLocalized(@"vimnewmachinewindow.continue-with-virtual-intel-mac-for-intel-specific-apps", @"Continue with Longmode for Intel-only apps, OpenGL-based apps, plug-ins, or kernel extensions that can’t run using Rosetta."));
     NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageNamed:@"RecommendedVirtualBuddy"]?:NSApp.applicationIconImage];
     [icon.widthAnchor constraintEqualToConstant:44].active=YES;[icon.heightAnchor constraintEqualToConstant:44].active=YES;
     NSTextField *name=AssistantText(@"VirtualBuddy",15,NSFontWeightSemibold);
@@ -3138,7 +3138,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     BOOL previewAero=VIMWindowsShouldEnableAeroForEdition(guest,previewBuild,ed[@"EditionID"],[ed[@"IsServer"] boolValue]);
     self.windowsExpressCheckbox.toolTip=previewAero
         ?VIMLocalized(@"creation.windows-express-tooltip-aero", @"Installs Windows, updates, drivers, and enables Aero Glass automatically.")
-        :VIMLocalized(@"creation.windows-express-tooltip-standard", @"Installs Windows and Virtual Aero Glass drivers automatically.");
+        :VIMLocalized(@"creation.windows-express-tooltip-standard", @"Installs Windows and Longmode drivers automatically.");
 
     BOOL expressOn=canExpress&&self.windowsExpressCheckbox.state==NSControlStateValueOn;
     self.windowsAccountCard.hidden=!canExpress;

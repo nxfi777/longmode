@@ -67,9 +67,9 @@ extern const uint64_t VIMD3DMetalMinimumSourceVersionDecimal;
 
 @interface VIMD3DMetalManager : NSObject
 
-/// Managed user-local runtime folder: ~/Library/Application Support/Virtual Aero Glass/Runtime
+/// Managed user-local runtime folder: ~/Library/Application Support/Longmode/Runtime
 + (NSURL *)managedRuntimeDirectoryURL;
-/// Managed user-imported framework path: ~/Library/Application Support/Virtual Aero Glass/Runtime/D3DMetal.framework
+/// Managed user-imported framework path: ~/Library/Application Support/Longmode/Runtime/D3DMetal.framework
 + (NSURL *)managedFrameworkURL;
 
 /// Persisted custom path (or managed copy path if present). Nil if unconfigured.
@@ -78,7 +78,7 @@ extern const uint64_t VIMD3DMetalMinimumSourceVersionDecimal;
 + (nullable NSString *)resolvedFrameworkPathForEnvironment:(nullable NSDictionary<NSString *, NSString *> *)environment;
 /// YES if path resolves to the managed user-imported copy under Application Support.
 + (BOOL)isManagedFrameworkPath:(nullable NSString *)path;
-/// Locates Virtual Aero Glass's built-in libd3dmetal-native.dylib (Runtime/lib or dev build).
+/// Locates Longmode's built-in libd3dmetal-native.dylib (Runtime/lib or dev build).
 + (nullable NSString *)bundledD3DMetalNativeLibraryPath;
 
 /// Persists a validated framework path (or clears it when nil). Rejects invalid frameworks.

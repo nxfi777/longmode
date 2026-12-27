@@ -35,7 +35,7 @@ vag_ctl = load_vag_ctl()
 
 
 class MockAppResponder:
-    """Simulates Virtual Aero Glass.app processing Channel A Request.json files."""
+    """Simulates Longmode.app processing Channel A Request.json files."""
 
     def __init__(self, diag_dir: Path, session_id: str, handler):
         self.diag_dir = diag_dir

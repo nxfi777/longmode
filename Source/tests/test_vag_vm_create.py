@@ -995,7 +995,7 @@ class TestXPFAT12FloppyAndWinntSif(unittest.TestCase):
 
 class TestHardwareGuardsAndAtomicOverwrite(unittest.TestCase):
     def test_build_launch_command_defaults_to_background(self) -> None:
-        app_bin = Path("/Applications/Virtual Aero Glass.app/Contents/MacOS/Virtual Aero Glass")
+        app_bin = Path("/Applications/Longmode.app/Contents/MacOS/Longmode")
         vm_path = Path("/tmp/Example.vintelmac")
         cmd_bg = cli.build_launch_command(app_bin, vm_path)
         self.assertIn("--background", cmd_bg)

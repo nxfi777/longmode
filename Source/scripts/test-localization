@@ -69,12 +69,15 @@ with tempfile.TemporaryDirectory(prefix='vim-localization-') as work:
     # a source coverage test only; unknown runtime phases still display their
     # original title and never interrupt installation.
     progress_entries = json.loads((app_source / 'InstallerProgress.xcstrings').read_text())['strings']
-    worker = (source / 'tools/HostInstall/install-worker.m').read_text()
+    # (Longmode leaves out the tools for old Mac guests, so these two may be missing.)
+    def optional(path):
+        return path.read_text() if path.is_file() else ''
+    worker = optional(source / 'tools/HostInstall/install-worker.m')
     for title in re.findall(r'@"([^"\n]*…)"', worker):
         assert title in progress_entries, f'Missing native installer progress: {title}'
     guest_labels = (app_source / 'VIMGuestSetupLabels.h').read_text()
     label_names = set(re.findall(r'@"((?:[^"\\]|\\.)*)":VIMLocalized', guest_labels))
-    guest_ui = (source / 'tools/guest-progress.m').read_text()
+    guest_ui = optional(source / 'tools/guest-progress.m')
     for title in re.findall(r'\[self text:@"((?:[^"\\]|\\.)*)"\]', guest_ui):
         assert title in label_names, f'Missing standalone guest UI label: {title}'
     for path in app_source.glob('*.[mh]'):
@@ -102,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix='vim-localization-') as work:
         re.compile(r'\b(?:[A-Z]\w*Error|Fail)\(\s*(?:error\s*,\s*)?@"([A-Z][a-z]+ (?:[^"\\\n]|\\.)*)"'),
     )
     same_in_every_language = {
-        'Virtual Aero Glass',                        # app brand name
+        'Longmode',                        # app brand name
         'MB', 'GB', 'OpenGL:',                       # units and product names
         'Control–Option', 'Command–Option',          # macOS shows key names in English
         '-v debug=0x100',                            # example boot arguments
@@ -140,7 +143,7 @@ with tempfile.TemporaryDirectory(prefix='vim-localization-') as work:
         if element.tag in ('menu', 'menuItem') and element.get('title'):
             assert element.get('id') + '.title' in menu_values, f'Missing XIB menu: {element.get("title")}'
     if options.derived_data:
-        product = options.derived_data / 'Build/Products' / options.configuration / 'Virtual Aero Glass.app'
+        product = options.derived_data / 'Build/Products' / options.configuration / 'Longmode.app'
         info = plistlib.loads((product / 'Contents/Info.plist').read_bytes())
         assert info['CFBundleDevelopmentRegion'] == 'en'
         assert info['NSMicrophoneUsageDescription'] and info['NSRemovableVolumesUsageDescription']

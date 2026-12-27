@@ -152,13 +152,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Check the Virtual Aero Glass releases page for a version compatible with this Mac."
+            "value" : "Check the Longmode releases page for a version compatible with this Mac."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请前往Virtual Aero Glass发布页面，查找兼容此Mac的版本。"
+            "value" : "请前往Longmode发布页面，查找兼容此Mac的版本。"
           }
         }
       }
@@ -170,13 +170,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Choose a Virtual Aero Glass package (.vintelmac)."
+            "value" : "Choose a Longmode package (.vintelmac)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请选择Virtual Aero Glass虚拟机包（.vintelmac）。"
+            "value" : "请选择Longmode虚拟机包（.vintelmac）。"
           }
         }
       }
@@ -454,7 +454,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass"
+            "value" : "Longmode"
           }
         },
         "zh-Hans" : {
@@ -724,13 +724,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Turn off Rosetta for Virtual Aero Glass"
+            "value" : "Turn off Rosetta for Longmode"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "关闭Virtual Aero Glass的Rosetta运行模式"
+            "value" : "关闭Longmode的Rosetta运行模式"
           }
         }
       }
@@ -753,6 +753,24 @@
         }
       }
     },
+    "app.version-label" : {
+      "comment" : "AppDelegate.m: Updates:",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Version:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "版本："
+          }
+        }
+      }
+    },
     "app.virtual-intel-mac-library" : {
       "comment" : "AppDelegate.m: Virtual Intel Mac Library",
       "extractionState" : "manual",
@@ -760,13 +778,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass Library"
+            "value" : "Longmode Library"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass虚拟机库"
+            "value" : "Longmode虚拟机库"
           }
         }
       }
@@ -778,13 +796,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass needs to run natively on this Apple silicon Mac. Quit the app, select it in Finder, and choose File → Get Info. Turn off “Open using Rosetta”, then open the app again."
+            "value" : "Longmode needs to run natively on this Apple silicon Mac. Quit the app, select it in Finder, and choose File → Get Info. Turn off “Open using Rosetta”, then open the app again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass需要在此Apple芯片Mac上原生运行。请退出应用，在访达中选中它，然后选择“文件”→“显示简介”。关闭“使用Rosetta打开”，再重新打开应用。"
+            "value" : "Longmode需要在此Apple芯片Mac上原生运行。请退出应用，在访达中选中它，然后选择“文件”→“显示简介”。关闭“使用Rosetta打开”，再重新打开应用。"
           }
         }
       }
@@ -796,13 +814,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass Project"
+            "value" : "Longmode Project"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass项目"
+            "value" : "Longmode项目"
           }
         }
       }
@@ -814,13 +832,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass folder"
+            "value" : "Longmode folder"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass文件夹"
+            "value" : "Longmode文件夹"
           }
         }
       }
@@ -832,13 +850,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass folder:"
+            "value" : "Longmode folder:"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass文件夹："
+            "value" : "Longmode文件夹："
           }
         }
       }
@@ -4526,7 +4544,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This image uses a disk format or compression method that Virtual Aero Glass can’t read. Choose an ISO, CDR or Toast image, or a DMG that is uncompressed or uses zlib, bzip2 or LZFSE compression. No conversion was attempted, and your original image hasn’t been changed."
+            "value" : "This image uses a disk format or compression method that Longmode can’t read. Choose an ISO, CDR or Toast image, or a DMG that is uncompressed or uses zlib, bzip2 or LZFSE compression. No conversion was attempted, and your original image hasn’t been changed."
           }
         },
         "zh-Hans" : {
@@ -4562,7 +4580,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass can’t read this image. Choose it again using Connect Image, and allow access if macOS asks."
+            "value" : "Longmode can’t read this image. Choose it again using Connect Image, and allow access if macOS asks."
           }
         },
         "zh-Hans" : {
@@ -7280,13 +7298,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Setup couldn’t finish. Check Session Details in the Virtual Aero Glass app before trying again."
+            "value" : "Setup couldn’t finish. Check Session Details in the Longmode app before trying again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "设置未能完成。重试前，请在Virtual Aero Glass应用中检查“会话详情”。"
+            "value" : "设置未能完成。重试前，请在Longmode应用中检查“会话详情”。"
           }
         }
       }
@@ -7805,13 +7823,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Try again, or use Restart in the Virtual Aero Glass app."
+            "value" : "Try again, or use Restart in the Longmode app."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请重试，或在Virtual Aero Glass应用中选择“重新启动”。"
+            "value" : "请重试，或在Longmode应用中选择“重新启动”。"
           }
         }
       }
@@ -7839,7 +7857,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass Setup"
+            "value" : "Longmode Setup"
           }
         },
         "zh-Hans" : {
@@ -7944,13 +7962,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The Intel graphics helper could not be checked. Reinstall Virtual Aero Glass and try again."
+            "value" : "The Intel graphics helper could not be checked. Reinstall Longmode and try again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法检查Intel图形辅助程序。请重新安装Virtual Aero Glass后重试。"
+            "value" : "无法检查Intel图形辅助程序。请重新安装Longmode后重试。"
           }
         }
       }
@@ -7962,13 +7980,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The Intel graphics helper could not finish its startup check. Reinstall Virtual Aero Glass or check for a macOS update."
+            "value" : "The Intel graphics helper could not finish its startup check. Reinstall Longmode or check for a macOS update."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Intel图形辅助程序未能完成启动检查。请重新安装Virtual Aero Glass，或检查macOS更新。"
+            "value" : "Intel图形辅助程序未能完成启动检查。请重新安装Longmode，或检查macOS更新。"
           }
         }
       }
@@ -7980,13 +7998,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The Intel graphics helper is missing. Reinstall Virtual Aero Glass before starting a virtual machine."
+            "value" : "The Intel graphics helper is missing. Reinstall Longmode before starting a virtual machine."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "缺少Intel图形辅助程序。请重新安装Virtual Aero Glass后再启动虚拟机。"
+            "value" : "缺少Intel图形辅助程序。请重新安装Longmode后再启动虚拟机。"
           }
         }
       }
@@ -7998,7 +8016,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass needs Rosetta for Intel graphics support on this Apple silicon Mac. Install Rosetta using Apple’s installer, then try starting your virtual machine again."
+            "value" : "Longmode needs Rosetta for Intel graphics support on this Apple silicon Mac. Install Rosetta using Apple’s installer, then try starting your virtual machine again."
           }
         },
         "zh-Hans" : {
@@ -8016,13 +8034,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass requires an update for macOS %@."
+            "value" : "Longmode requires an update for macOS %@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass需要更新才能在macOS %@上运行。"
+            "value" : "Longmode需要更新才能在macOS %@上运行。"
           }
         }
       }
@@ -8052,7 +8070,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allow Removable Volumes for Virtual Aero Glass USB Helper in System Settings → Privacy & Security → Files and Folders, then try again."
+            "value" : "Allow Removable Volumes for Longmode USB Helper in System Settings → Privacy & Security → Files and Folders, then try again."
           }
         },
         "zh-Hans" : {
@@ -8160,7 +8178,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This device contains Virtual Aero Glass or its library and cannot be connected. Move those files to another drive first."
+            "value" : "This device contains Longmode or its library and cannot be connected. Move those files to another drive first."
           }
         },
         "zh-Hans" : {
@@ -8178,7 +8196,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This device contains Virtual Aero Glass or its library and cannot be unmounted. Move the app and library to another drive first."
+            "value" : "This device contains Longmode or its library and cannot be unmounted. Move the app and library to another drive first."
           }
         },
         "zh-Hans" : {
@@ -9528,7 +9546,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Big Sur installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using Virtual Aero Glass."
+            "value" : "This Big Sur installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using Longmode."
           }
         },
         "zh-Hans" : {
@@ -9600,7 +9618,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This image is %@ %@. Virtual Aero Glass installs %@ only from the %@ image.\n\nDownload the supported image, or choose %@ without an installer and Virtual Aero Glass downloads it for you."
+            "value" : "This image is %@ %@. Longmode installs %@ only from the %@ image.\n\nDownload the supported image, or choose %@ without an installer and Longmode downloads it for you."
           }
         },
         "zh-Hans" : {
@@ -10914,13 +10932,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Shut down the virtual machine and close any other Virtual Aero Glass session using it, then try again."
+            "value" : "Shut down the virtual machine and close any other Longmode session using it, then try again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请关闭虚拟机，并关闭正在使用它的其他Virtual Aero Glass会话，然后重试。"
+            "value" : "请关闭虚拟机，并关闭正在使用它的其他Longmode会话，然后重试。"
           }
         }
       }
@@ -11166,7 +11184,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Another copy of Virtual Aero Glass is organizing this library. Try again after it finishes."
+            "value" : "Another copy of Longmode is organizing this library. Try again after it finishes."
           }
         },
         "zh-Hans" : {
@@ -12402,13 +12420,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This app is missing its networking helper. Open the complete Virtual Aero Glass app."
+            "value" : "This app is missing its networking helper. Open the complete Longmode app."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此应用缺少网络辅助程序。请打开完整的Virtual Aero Glass应用。"
+            "value" : "此应用缺少网络辅助程序。请打开完整的Longmode应用。"
           }
         }
       }
@@ -14652,7 +14670,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "应用内已打包新版Virtual Aero Glass客户机工具（驱动 %@，Agent %@）。可打开“操作 → 安装客户机工具…”以更新Windows。"
+            "value" : "应用内已打包新版Longmode客户机工具（驱动 %@，Agent %@）。可打开“操作 → 安装客户机工具…”以更新Windows。"
           }
         }
       }
@@ -14723,7 +14741,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请先在Windows中安装并启动Virtual Aero Glass客户机工具，然后再拖放文件。"
+            "value" : "请先在Windows中安装并启动Longmode客户机工具，然后再拖放文件。"
           }
         }
       }
@@ -15221,13 +15239,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open the Apple silicon version of Virtual Aero Glass. The Intel app cannot use hardware virtualization through Rosetta."
+            "value" : "Open the Apple silicon version of Longmode. The Intel app cannot use hardware virtualization through Rosetta."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请打开Apple芯片版本的Virtual Aero Glass。Intel版本无法通过Rosetta使用硬件虚拟化。"
+            "value" : "请打开Apple芯片版本的Longmode。Intel版本无法通过Rosetta使用硬件虚拟化。"
           }
         }
       }
@@ -15239,13 +15257,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open the complete Virtual Aero Glass app to connect disk images."
+            "value" : "Open the complete Longmode app to connect disk images."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请打开完整的Virtual Aero Glass应用以连接磁盘映像。"
+            "value" : "请打开完整的Longmode应用以连接磁盘映像。"
           }
         }
       }
@@ -15848,7 +15866,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Save your work in this Mac first. Virtual Aero Glass will prepare and install its graphics support. This can take several minutes. Keep this Mac running until setup finishes, then shut it down and open it again."
+            "value" : "Save your work in this Mac first. Longmode will prepare and install its graphics support. This can take several minutes. Keep this Mac running until setup finishes, then shut it down and open it again."
           }
         },
         "zh-Hans" : {
@@ -15956,13 +15974,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Setup status couldn’t be confirmed. Keep this Mac running and check Session Details in the Virtual Aero Glass app."
+            "value" : "Setup status couldn’t be confirmed. Keep this Mac running and check Session Details in the Longmode app."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法确认设置状态。请保持此虚拟机运行，并在Virtual Aero Glass应用中查看“会话详情”。"
+            "value" : "无法确认设置状态。请保持此虚拟机运行，并在Longmode应用中查看“会话详情”。"
           }
         }
       }
@@ -16675,13 +16693,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This device contains Virtual Aero Glass, a virtual machine, or its library and cannot be unmounted. Move those files to another drive first."
+            "value" : "This device contains Longmode, a virtual machine, or its library and cannot be unmounted. Move those files to another drive first."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此设备包含Virtual Aero Glass、虚拟机或虚拟机库，无法卸载。请先将这些文件移至其他驱动器。"
+            "value" : "此设备包含Longmode、虚拟机或虚拟机库，无法卸载。请先将这些文件移至其他驱动器。"
           }
         }
       }
@@ -17610,13 +17628,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allow Virtual Aero Glass to use this Mac’s microphone."
+            "value" : "Allow Longmode to use this Mac’s microphone."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "允许Virtual Aero Glass使用此Mac的麦克风。"
+            "value" : "允许Longmode使用此Mac的麦克风。"
           }
         }
       }
@@ -19765,13 +19783,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "You can allow Virtual Aero Glass to use this Mac’s microphone in Privacy settings."
+            "value" : "You can allow Longmode to use this Mac’s microphone in Privacy settings."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "你可以在隐私设置中，允许Virtual Aero Glass使用此Mac的麦克风。"
+            "value" : "你可以在隐私设置中，允许Longmode使用此Mac的麦克风。"
           }
         }
       }
@@ -22862,13 +22880,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "A new version of Virtual Aero Glass (%@) is available!"
+            "value" : "A new version of Longmode (%@) is available!"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "发现新版本Virtual Aero Glass（%@）！"
+            "value" : "发现新版本Longmode（%@）！"
           }
         }
       }
@@ -22913,13 +22931,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass does not have permission to replace the app at its current location."
+            "value" : "Longmode does not have permission to replace the app at its current location."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass没有权限替换当前路径下的应用。"
+            "value" : "Longmode没有权限替换当前路径下的应用。"
           }
         }
       }
@@ -22947,13 +22965,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass is running from a read-only disk image. Move it to Applications to update."
+            "value" : "Longmode is running from a read-only disk image. Move it to Applications to update."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass当前正从只读磁盘映像运行。请将其移至“应用程序”后再更新。"
+            "value" : "Longmode当前正从只读磁盘映像运行。请将其移至“应用程序”后再更新。"
           }
         }
       }
@@ -22981,13 +22999,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Reveal the verified new Virtual Aero Glass.app in Finder to replace your existing copy manually."
+            "value" : "Reveal the verified new Longmode.app in Finder to replace your existing copy manually."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "可在访达中显示已通过校验的新版Virtual Aero Glass.app并手动替换。"
+            "value" : "可在访达中显示已通过校验的新版Longmode.app并手动替换。"
           }
         }
       }
@@ -23187,13 +23205,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Move Virtual Aero Glass to Applications before installing updates in-place."
+            "value" : "Move Longmode to Applications before installing updates in-place."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请先将Virtual Aero Glass移至“应用程序”文件夹，然后再进行原地更新。"
+            "value" : "请先将Longmode移至“应用程序”文件夹，然后再进行原地更新。"
           }
         }
       }
@@ -23377,13 +23395,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass %@ is available. You’re using %@."
+            "value" : "Longmode %@ is available. You’re using %@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass %@ 现已可用。你当前使用的是 %@。"
+            "value" : "Longmode %@ 现已可用。你当前使用的是 %@。"
           }
         }
       }
@@ -23464,13 +23482,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "You’re using Virtual Aero Glass %@."
+            "value" : "You’re using Longmode %@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "你正在使用Virtual Aero Glass %@。"
+            "value" : "你正在使用Longmode %@。"
           }
         }
       }
@@ -23572,13 +23590,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This development build does not include USB capture. Open the complete Virtual Aero Glass app."
+            "value" : "This development build does not include USB capture. Open the complete Longmode app."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此开发构建不包含USB捕获功能。请打开完整的Virtual Aero Glass应用。"
+            "value" : "此开发构建不包含USB捕获功能。请打开完整的Longmode应用。"
           }
         }
       }
@@ -23816,13 +23834,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The Intel graphics helper is missing. Reinstall Virtual Aero Glass and try again."
+            "value" : "The Intel graphics helper is missing. Reinstall Longmode and try again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "缺少Intel图形辅助程序。请重新安装Virtual Aero Glass，然后重试。"
+            "value" : "缺少Intel图形辅助程序。请重新安装Longmode，然后重试。"
           }
         }
       }
@@ -23833,13 +23851,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The Rosetta installer is missing. Reinstall Virtual Aero Glass, then try again."
+            "value" : "The Rosetta installer is missing. Reinstall Longmode, then try again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "缺少Rosetta安装程序。请重新安装Virtual Aero Glass，然后重试。"
+            "value" : "缺少Rosetta安装程序。请重新安装Longmode，然后重试。"
           }
         }
       }
@@ -24241,7 +24259,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This %@ installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using Virtual Aero Glass."
+            "value" : "This %@ installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using Longmode."
           }
         },
         "zh-Hans" : {
@@ -24428,7 +24446,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Use this Virtual Aero Glass folder?"
+            "value" : "Use this Longmode folder?"
           }
         },
         "zh-Hans" : {
@@ -25071,13 +25089,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open the complete Virtual Aero Glass app to maintain its disks."
+            "value" : "Open the complete Longmode app to maintain its disks."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请打开完整的Virtual Aero Glass应用以维护磁盘。"
+            "value" : "请打开完整的Longmode应用以维护磁盘。"
           }
         }
       }
@@ -25326,7 +25344,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Continue with Virtual Aero Glass for Intel-only apps, OpenGL-based apps, plug-ins, or kernel extensions that can’t run using Rosetta."
+            "value" : "Continue with Longmode for Intel-only apps, OpenGL-based apps, plug-ins, or kernel extensions that can’t run using Rosetta."
           }
         },
         "zh-Hans" : {
@@ -26562,13 +26580,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Verified %lu/5 ARM64 binaries (macOS %@+).\n%@\n\nCopy into Virtual Aero Glass so it stays available if the original moves, or use it in place."
+            "value" : "Verified %lu/5 ARM64 binaries (macOS %@+).\n%@\n\nCopy into Longmode so it stays available if the original moves, or use it in place."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已验证%lu/5个ARM64二进制文件（macOS %@+）。\n%@\n\n可复制到Virtual Aero Glass内以防原路径变动，或直接原地引用。"
+            "value" : "已验证%lu/5个ARM64二进制文件（macOS %@+）。\n%@\n\n可复制到Longmode内以防原路径变动，或直接原地引用。"
           }
         }
       }
@@ -27132,13 +27150,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Removes the D3DMetal.framework reference from Virtual Aero Glass. The original file will not be deleted."
+            "value" : "Removes the D3DMetal.framework reference from Longmode. The original file will not be deleted."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅移除Virtual Aero Glass中的引用，不会删除磁盘上的原文件。"
+            "value" : "仅移除Longmode中的引用，不会删除磁盘上的原文件。"
           }
         }
       }
@@ -27148,13 +27166,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Removes the imported copy of D3DMetal.framework from Virtual Aero Glass. External apps such as CrossOver are not affected."
+            "value" : "Removes the imported copy of D3DMetal.framework from Longmode. External apps such as CrossOver are not affected."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将删除Virtual Aero Glass中导入的D3DMetal.framework副本，不会影响CrossOver等外部应用。"
+            "value" : "将删除Longmode中导入的D3DMetal.framework副本，不会影响CrossOver等外部应用。"
           }
         }
       }
@@ -27665,13 +27683,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass Runtime"
+            "value" : "Longmode Runtime"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass运行时"
+            "value" : "Longmode运行时"
           }
         }
       }
@@ -28038,13 +28056,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keep at least one Virtual Aero Glass library folder."
+            "value" : "Keep at least one Longmode library folder."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请至少保留一个Virtual Aero Glass资源库文件夹。"
+            "value" : "请至少保留一个Longmode资源库文件夹。"
           }
         }
       }
@@ -28667,13 +28685,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass Project"
+            "value" : "Longmode Project"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass项目主页"
+            "value" : "Longmode项目主页"
           }
         }
       }
@@ -29245,13 +29263,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass %@ requires macOS %@ or later."
+            "value" : "Longmode %@ requires macOS %@ or later."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass %@需要macOS %@或更高版本。"
+            "value" : "Longmode %@需要macOS %@或更高版本。"
           }
         }
       }
@@ -29451,13 +29469,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, virglrenderer, and viogpu-wddm\n%@"
+            "value" : "Based on Virtual Aero Glass by HongyuS, Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, virglrenderer, and viogpu-wddm\n%@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass由HongyuS开发\n基于nfzerox的Virtual Intel Mac与Sam Henri Gold的Hybrid Hypervisor\n%@\n由DXMT、virglrenderer与viogpu-wddm驱动\n%@"
+            "value" : "基于HongyuS的Virtual Aero Glass、nfzerox的Virtual Intel Mac与Sam Henri Gold的Hybrid Hypervisor\n%@\n由DXMT、virglrenderer与viogpu-wddm驱动\n%@"
           }
         }
       }
@@ -34086,13 +34104,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Installs Windows and Virtual Aero Glass drivers automatically."
+            "value" : "Installs Windows and Longmode drivers automatically."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "自动安装Windows及Virtual Aero Glass驱动。"
+            "value" : "自动安装Windows及Longmode驱动。"
           }
         }
       }
@@ -34950,13 +34968,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, KosmicKrisp, virglrenderer, viogpu-wddm, swtpm, and WinFsp\n%@\n%@"
+            "value" : "Based on Virtual Aero Glass by HongyuS, Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, KosmicKrisp, virglrenderer, viogpu-wddm, swtpm, and WinFsp\n%@\n%@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass由HongyuS开发\n基于nfzerox的Virtual Intel Mac与Sam Henri Gold的融合式硬件加速虚拟化\n%@\n由DXMT、KosmicKrisp、virglrenderer、viogpu-wddm、swtpm与WinFsp驱动\n%@\n%@"
+            "value" : "基于HongyuS的Virtual Aero Glass、nfzerox的Virtual Intel Mac与Sam Henri Gold的Hybrid Hypervisor\n%@\n由DXMT、KosmicKrisp、virglrenderer、viogpu-wddm、swtpm与WinFsp驱动\n%@\n%@"
           }
         }
       }
@@ -35940,13 +35958,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass will finish setting up fast shared folders automatically after Windows restarts."
+            "value" : "Longmode will finish setting up fast shared folders automatically after Windows restarts."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Windows重启后，Virtual Aero Glass会自动完成高速共享文件夹的配置。"
+            "value" : "Windows重启后，Longmode会自动完成高速共享文件夹的配置。"
           }
         }
       }
@@ -38190,13 +38208,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Kept off so Virtual Aero Glass drivers can load."
+            "value" : "Kept off so Longmode drivers can load."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "默认关闭，以加载Virtual Aero Glass驱动。"
+            "value" : "默认关闭，以加载Longmode驱动。"
           }
         }
       }

@@ -86,6 +86,9 @@
 /Source/scripts/build_freshness.py
 /Source/scripts/build-usb-helper.py
 /Source/scripts/test-localization
+/Source/probes/localization-tests.m
+/Source/probes/localization-integration-tests.m
+/Source/tools/guest-progress-labels.h
 
 # Tests of the Windows side and the app
 /Source/tests/test_windows_profiles.py

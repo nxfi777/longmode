@@ -628,7 +628,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     NSString *fromLine = sourceLabel.length
         ? [NSString stringWithFormat:@"%@ (%@)", sourceLabel, check.frameworkPath.stringByAbbreviatingWithTildeInPath]
         : check.frameworkPath.stringByAbbreviatingWithTildeInPath;
-    choice.informativeText = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.alert.install-mode-detail", @"Verified %lu/5 ARM64 binaries (macOS %@+).\n%@\n\nCopy into Virtual Aero Glass so it stays available if the original moves, or use it in place."),
+    choice.informativeText = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.alert.install-mode-detail", @"Verified %lu/5 ARM64 binaries (macOS %@+).\n%@\n\nCopy into Longmode so it stays available if the original moves, or use it in place."),
                               (unsigned long)check.arm64SliceCount,
                               check.requiredMinOSString ?: @"27.0",
                               fromLine];
@@ -769,8 +769,8 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     confirm.alertStyle = NSAlertStyleWarning;
     confirm.messageText = VIMLocalized(@"d3dmetal.setup.remove-confirm-title", @"Remove D3DMetal Configuration?");
     confirm.informativeText = hasManaged
-        ? VIMLocalized(@"d3dmetal.setup.remove-confirm-managed", @"Removes the imported copy of D3DMetal.framework from Virtual Aero Glass. External apps such as CrossOver are not affected.")
-        : VIMLocalized(@"d3dmetal.setup.remove-confirm-external", @"Removes the D3DMetal.framework reference from Virtual Aero Glass. The original file will not be deleted.");
+        ? VIMLocalized(@"d3dmetal.setup.remove-confirm-managed", @"Removes the imported copy of D3DMetal.framework from Longmode. External apps such as CrossOver are not affected.")
+        : VIMLocalized(@"d3dmetal.setup.remove-confirm-external", @"Removes the D3DMetal.framework reference from Longmode. The original file will not be deleted.");
     [confirm addButtonWithTitle:VIMLocalized(@"d3dmetal.setup.remove", @"Remove")];
     [confirm addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
 

@@ -3,18 +3,18 @@
 <plist version="1.0"><dict>
 <!-- Finder, the Dock and System Settings show CFBundleDisplayName from each
      language's InfoPlist.strings only when this flag is set. -->
-<key>CFBundleDisplayName</key><string>Virtual Aero Glass</string>
+<key>CFBundleDisplayName</key><string>Longmode</string>
 <key>LSHasLocalizedDisplayName</key><true/>
 <key>CFBundleDocumentTypes</key><array><dict>
-<key>CFBundleTypeName</key><string>Virtual Aero Glass Machine</string>
+<key>CFBundleTypeName</key><string>Longmode Machine</string>
 <key>CFBundleTypeRole</key><string>Editor</string>
-<key>LSHandlerRank</key><string>Owner</string>
+<key>LSHandlerRank</key><string>Default</string>
 <key>LSItemContentTypes</key><array><string>com.hongyus.virtualaeroglass.machine</string></array>
 <key>LSTypeIsPackage</key><true/>
 </dict></array>
-<key>UTExportedTypeDeclarations</key><array><dict>
+<key>UTImportedTypeDeclarations</key><array><dict>
 <key>UTTypeIdentifier</key><string>com.hongyus.virtualaeroglass.machine</string>
-<key>UTTypeDescription</key><string>Virtual Aero Glass Machine</string>
+<key>UTTypeDescription</key><string>Longmode Machine</string>
 <key>UTTypeConformsTo</key><array><string>com.apple.package</string></array>
 <key>UTTypeTagSpecification</key><dict>
 <key>public.filename-extension</key><array><string>vintelmac</string></array>

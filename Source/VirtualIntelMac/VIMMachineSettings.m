@@ -1246,7 +1246,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSPopUpButton *output=[self audioPopup:NO],*input=[self audioPopup:YES];
         NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:VIMLocalized(@"settings.sound-output", @"Sound Output:")],output],@[[NSTextField labelWithString:VIMLocalized(@"settings.microphone", @"Microphone:")],input]]];grid.rowSpacing=20;grid.columnSpacing=12;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
         NSButton *hostAccess=[self button:VIMLocalized(@"vimmachinesettings.open-system-settings", @"Open System Settings") action:@selector(microphone:)];
-        hostAccess.toolTip=VIMLocalized(@"settings.allow-virtual-intel-mac-to-use-this-mac-s-microphone", @"Allow Virtual Aero Glass to use this Mac’s microphone.");
+        hostAccess.toolTip=VIMLocalized(@"settings.allow-virtual-intel-mac-to-use-this-mac-s-microphone", @"Allow Longmode to use this Mac’s microphone.");
         return VIMColumn(@[grid,hostAccess,
             VIMText(VIMLocalized(@"settings.changes-take-effect-the-next-time-the-virtual-mac-starts", @"Changes take effect the next time the virtual machine starts."),NO)]);
     }
@@ -1630,7 +1630,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         sbStatusRow.alignment=NSLayoutAttributeCenterY;
         sbStatusRow.spacing=6;
         NSTextField *sbNote=VIMText(isUEFI
-            ?VIMLocalized(@"settings.security.secure-boot.note", @"Kept off so Virtual Aero Glass drivers can load.")
+            ?VIMLocalized(@"settings.security.secure-boot.note", @"Kept off so Longmode drivers can load.")
             :VIMLocalized(@"settings.security.secure-boot.bios-note", @"Requires 64-bit UEFI firmware."),NO);
         sbNote.font=[NSFont systemFontOfSize:11.5];
         NSStackView *sbSection=VIMColumn(@[sbTitle,sbStatusRow,sbNote]);
@@ -1707,7 +1707,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if(self.maintenanceWindow||[VIMDiskMaintenance hasActiveOperation])return;
     NSString *qemuImgPath=[VIMMachine resolvedQemuImgPath];
     if(!qemuImgPath.length) {
-        VIMPresentError([NSError errorWithDomain:@"VirtualIntelMac.Runtime" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"vimmachinesettings.open-the-complete-virtual-intel-mac-app-to-maintain", @"Open the complete Virtual Aero Glass app to maintain its disks.")}],self.window);
+        VIMPresentError([NSError errorWithDomain:@"VirtualIntelMac.Runtime" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"vimmachinesettings.open-the-complete-virtual-intel-mac-app-to-maintain", @"Open the complete Longmode app to maintain its disks.")}],self.window);
         return;
     }
     NSURL *image=[NSURL fileURLWithPath:qemuImgPath];
@@ -3442,7 +3442,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 + (void)requestMicrophoneAccessFromWindow:(NSWindow *)window {
     if([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]==AVAuthorizationStatusNotDetermined) {
         [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted){
-            if(!granted)dispatch_async(dispatch_get_main_queue(),^{NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"settings.microphone-access-is-turned-off", @"Microphone access is turned off");alert.informativeText=VIMLocalized(@"settings.you-can-allow-virtual-intel-mac-to-use-this-mac", @"You can allow Virtual Aero Glass to use this Mac’s microphone in Privacy settings.");[alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];VIMPresentAlert(alert,window,nil);});
+            if(!granted)dispatch_async(dispatch_get_main_queue(),^{NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"settings.microphone-access-is-turned-off", @"Microphone access is turned off");alert.informativeText=VIMLocalized(@"settings.you-can-allow-virtual-intel-mac-to-use-this-mac", @"You can allow Longmode to use this Mac’s microphone in Privacy settings.");[alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];VIMPresentAlert(alert,window,nil);});
         }];
     } else [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]];
 }

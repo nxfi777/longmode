@@ -1825,7 +1825,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     BOOL appleSilicon=NO;
     int translated=0;size_t translatedSize=sizeof(translated);
     if(sysctlbyname("sysctl.proc_translated",&translated,&translatedSize,NULL,0)==0&&translated) {
-        if(error)*error=VIMSessionError(VIMLocalized(@"session.open-the-apple-silicon-version-of-virtual-intel-mac-the", @"Open the Apple silicon version of Virtual Aero Glass. The Intel app cannot use hardware virtualization through Rosetta."));
+        if(error)*error=VIMSessionError(VIMLocalized(@"session.open-the-apple-silicon-version-of-virtual-intel-mac-the", @"Open the Apple silicon version of Longmode. The Intel app cannot use hardware virtualization through Rosetta."));
         return NO;
     }
 #endif
@@ -2369,7 +2369,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSUInteger maxBackendMemory=(appleSilicon&&!emulation)?VIMHybridMaximumMemoryMiB:1048576;
         NSUInteger winMemory=VIMWindowsEffectiveMemoryMiB(self.machine.guest,config,effectiveMemory,maxBackendMemory);
         if(winMemory!=effectiveMemory) {
-            [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Adjusted Windows RAM from %lu MiB to %lu MiB (32-bit pc <3584 MiB PCI hole guard / backend cap)\n",
+            [self.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Adjusted Windows RAM from %lu MiB to %lu MiB (32-bit pc <3584 MiB PCI hole guard / backend cap)\n",
                 (unsigned long)effectiveMemory,(unsigned long)winMemory] dataUsingEncoding:NSUTF8StringEncoding]];
             effectiveMemory=winMemory;
             memory=[NSString stringWithFormat:@"%lu",(unsigned long)effectiveMemory];
@@ -2590,7 +2590,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     @"-device",[NSString stringWithFormat:@"virtio-fs-pci,id=vag_virtiofs0,tag=vag_shares,num-request-queues=4,queue-size=1024,num-workers=16,shares-file=%@",VIMOptionPath(sharesPath)]]];
                 self.virtioFsDeviceAttached=YES;
             } else {
-                [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Warning: could not write virtiofs-shares.json (%@); falling back to WebDAV.\n",vfsJsonErr.localizedDescription?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+                [self.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Warning: could not write virtiofs-shares.json (%@); falling back to WebDAV.\n",vfsJsonErr.localizedDescription?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
             }
         }
         if(VIMWindowsAutoDisplayScalingEnabled(config)) {
@@ -3199,9 +3199,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] %@ runtime: %@\n",
         root.length?@"Development override":@"Bundled",qemu] dataUsingEncoding:NSUTF8StringEncoding]];
     if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue]&&VIMHostHasInternalBattery())
-        [self.log writeData:[@"[Virtual Aero Glass] Battery passthrough: enabled (ACPI PNP0C0A + ACPI0003)\n" dataUsingEncoding:NSUTF8StringEncoding]];
+        [self.log writeData:[@"[Longmode] Battery passthrough: enabled (ACPI PNP0C0A + ACPI0003)\n" dataUsingEncoding:NSUTF8StringEncoding]];
     if(self.tpmDeviceAttached)
-        [self.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Virtual TPM 2.0: enabled (swtpm pid %d, tpm-crb)\n",self.swtpmTask.processIdentifier] dataUsingEncoding:NSUTF8StringEncoding]];
+        [self.log writeData:[[NSString stringWithFormat:@"[Longmode] Virtual TPM 2.0: enabled (swtpm pid %d, tpm-crb)\n",self.swtpmTask.processIdentifier] dataUsingEncoding:NSUTF8StringEncoding]];
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
         VIMSession *session=weakSelf;if(!session||session.task!=task)return;
         session.displayView.inputHandler=nil;
@@ -3326,7 +3326,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         };
         NSError *sfError=nil;
         if(![self.sharedFolderServer start:&sfError]) {
-            [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] SharedFolderServer failed: %@\n",sfError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+            [self.log writeData:[[NSString stringWithFormat:@"\n[Longmode] SharedFolderServer failed: %@\n",sfError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
         }
     }
     [self updateInstallationActivity];
@@ -5233,7 +5233,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                             if(installError) {
                                 BOOL restored=[outcome[@"Phase"] isEqual:@"rolled-back"];
                                 [current.guestProgress updateMode:restored?@"failed":@"working" fraction:restored?0:-1
-                                    message:restored?VIMLocalized(@"session.setup-couldn-t-finish-the-original-system-files-were-restored", @"Setup couldn’t finish. The original system files were restored."):VIMLocalized(@"session.setup-status-couldn-t-be-confirmed-keep-this-mac-running", @"Setup status couldn’t be confirmed. Keep this Mac running and check Session Details in the Virtual Aero Glass app.")
+                                    message:restored?VIMLocalized(@"session.setup-couldn-t-finish-the-original-system-files-were-restored", @"Setup couldn’t finish. The original system files were restored."):VIMLocalized(@"session.setup-status-couldn-t-be-confirmed-keep-this-mac-running", @"Setup status couldn’t be confirmed. Keep this Mac running and check Session Details in the Longmode app.")
                                     completion:nil];
                             }
                             [current.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Installation: %@\n",result] dataUsingEncoding:NSUTF8StringEncoding]];
@@ -5935,7 +5935,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
     for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
     NSError *failure=nil;NSDictionary *storage=VIMHostUSBStorageInfo(device,protected,&failure);
-    if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains Virtual Aero Glass, a virtual machine, or its library and cannot be unmounted. Move those files to another drive first.")),self.window);return;}
+    if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains Longmode, a virtual machine, or its library and cannot be unmounted. Move those files to another drive first.")),self.window);return;}
     void (^connect)(void)=^{
         VIMSession *session=weakSelf;if(!session.task.running)return;
         session.usbOperationPending=YES;
@@ -6051,7 +6051,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self stopBootMenuKeyInjection];
     if(!self.machine.windowsGuest||!self.task.running||!self.control)return;
     self.bootMenuKeyTicks=0;
-    [self.log writeData:[@"\n[Virtual Aero Glass] Sending periodic F2 to enter SeaBIOS boot menu\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    [self.log writeData:[@"\n[Longmode] Sending periodic F2 to enter SeaBIOS boot menu\n" dataUsingEncoding:NSUTF8StringEncoding]];
     __weak VIMSession *weakSelf=self;
     self.bootMenuKeyTimer=[NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer){
         VIMSession *s=weakSelf;
@@ -6428,9 +6428,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             VIMSession *live=weakSelf;
             if(!live)return;
             if(ok) {
-                [live.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Guest clock sync completed (drift %lld ms)\n",(long long)driftMs] dataUsingEncoding:NSUTF8StringEncoding]];
+                [live.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Guest clock sync completed (drift %lld ms)\n",(long long)driftMs] dataUsingEncoding:NSUTF8StringEncoding]];
             } else if(err.length) {
-                [live.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Guest clock sync failed: %@\n",err] dataUsingEncoding:NSUTF8StringEncoding]];
+                [live.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Guest clock sync failed: %@\n",err] dataUsingEncoding:NSUTF8StringEncoding]];
             }
         }];
     }];
@@ -6458,7 +6458,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                             VIMSession *live=weakSelf;
                             if(!live)return;
                             if(!ok&&err.length) {
-                                [live.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Guest sign-out failed: %@\n",err] dataUsingEncoding:NSUTF8StringEncoding]];
+                                [live.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Guest sign-out failed: %@\n",err] dataUsingEncoding:NSUTF8StringEncoding]];
                             }
                         }];
                     }
@@ -6494,10 +6494,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         s.windowsDPISyncInFlight=NO;
         if(!ok) {
             s.lastRequestedWindowsDPI=0;
-            [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Windows DPI sync (%ld) failed: %@\n",(long)desiredDPI,err?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+            [s.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Windows DPI sync (%ld) failed: %@\n",(long)desiredDPI,err?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
             return;
         }
-        [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Windows DPI updated to %ld (signOutRequired=%d)\n",(long)appliedDPI,signOutRequired] dataUsingEncoding:NSUTF8StringEncoding]];
+        [s.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Windows DPI updated to %ld (signOutRequired=%d)\n",(long)appliedDPI,signOutRequired] dataUsingEncoding:NSUTF8StringEncoding]];
         if(signOutRequired) {
             [s showWindowsDPISignOutBannerForDPI:appliedDPI];
         } else if([s hasWindowsBannerWithID:@"dpi-signout"]) {
@@ -6519,9 +6519,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(!s)return;
         if(ok) {
             [s dismissWindowsBannerWithID:@"tls-reboot" invokeDismissBlock:NO];
-            [s.log writeData:[@"\n[Virtual Aero Glass] Requested graceful Windows restart via Guest Agent\n" dataUsingEncoding:NSUTF8StringEncoding]];
+            [s.log writeData:[@"\n[Longmode] Requested graceful Windows restart via Guest Agent\n" dataUsingEncoding:NSUTF8StringEncoding]];
         } else {
-            [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Guest restart request failed: %@\n",errorMessage?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+            [s.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Guest restart request failed: %@\n",errorMessage?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
             if(interactive&&errorMessage.length)VIMPresentError(VIMSessionError(errorMessage),s.window?:NSApp.mainWindow);
         }
     }];
@@ -6577,7 +6577,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(!s){if(completion)completion(ok,err);return;}
         s.windowsTLSFixInFlight=NO;
         [s persistWindowsGuestToolsStatus];
-        [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Apply Modern HTTPS: ok=%d tls12=%d reboot=%d err=%@\n",ok,tls12Enabled,rebootRequired,err?:@""] dataUsingEncoding:NSUTF8StringEncoding]];
+        [s.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Apply Modern HTTPS: ok=%d tls12=%d reboot=%d err=%@\n",ok,tls12Enabled,rebootRequired,err?:@""] dataUsingEncoding:NSUTF8StringEncoding]];
         if(ok) {
             NSString *detailMsg=rebootRequired
                 ?VIMLocalized(@"session.tls.applied.reboot-detail", @"TLS 1.2 and trusted root certificates were updated in Windows. Restart Windows for all apps to use the new settings.")
@@ -7004,9 +7004,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                         NSError *cleanupErr=nil;
                         if([live.machine completeWindowsExpressInstall:&cleanupErr]) {
                             live.expressInstallCleanupDone=YES;
-                            writeLog(@"\n[Virtual Aero Glass] Express setup completed (vag-agent ready); retired temporary setup media.\n");
+                            writeLog(@"\n[Longmode] Express setup completed (vag-agent ready); retired temporary setup media.\n");
                         } else if(cleanupErr) {
-                            writeLog([NSString stringWithFormat:@"\n[Virtual Aero Glass] Express setup cleanup deferred: %@\n",cleanupErr.localizedDescription]);
+                            writeLog([NSString stringWithFormat:@"\n[Longmode] Express setup cleanup deferred: %@\n",cleanupErr.localizedDescription]);
                         }
                     };
                     void (^ejectFloppyThenFinalize)(void)=^{
@@ -7014,7 +7014,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                             live.expressFloppyAttached=NO;
                             [live.control execute:@"eject" arguments:@{@"id":@"express-floppy-device",@"force":@YES} completion:^(id ignored2,NSError *ejectErr2){
                                 (void)ignored2;
-                                if(ejectErr2)writeLog([NSString stringWithFormat:@"\n[Virtual Aero Glass] Warning: QMP eject of express-floppy-device failed: %@\n",ejectErr2.localizedDescription]);
+                                if(ejectErr2)writeLog([NSString stringWithFormat:@"\n[Longmode] Warning: QMP eject of express-floppy-device failed: %@\n",ejectErr2.localizedDescription]);
                                 finalizeExpress();
                             }];
                         } else {
@@ -7025,7 +7025,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                         live.expressSetupISOAttached=NO;
                         [live.control execute:@"eject" arguments:@{@"id":@"express-setup-device",@"force":@YES} completion:^(id ignored,NSError *ejectErr){
                             (void)ignored;
-                            if(ejectErr)writeLog([NSString stringWithFormat:@"\n[Virtual Aero Glass] Warning: QMP eject of express-setup-device failed: %@\n",ejectErr.localizedDescription]);
+                            if(ejectErr)writeLog([NSString stringWithFormat:@"\n[Longmode] Warning: QMP eject of express-setup-device failed: %@\n",ejectErr.localizedDescription]);
                             ejectFloppyThenFinalize();
                         }];
                     } else {
@@ -7093,7 +7093,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     };
     NSError *err=nil;
     if(![agent startWithSocketPath:[self.runtimeDirectory stringByAppendingPathComponent:@"win-agent"] error:&err]) {
-        [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Windows Guest Agent socket connect deferred: %@\n",err.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+        [self.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Windows Guest Agent socket connect deferred: %@\n",err.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
     }
 }
 + (nullable NSDictionary<NSString *, id> *)bundledGuestToolsVersionInfo {
@@ -7300,9 +7300,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 VIMSession *s=weakSelf;
                 if(!s)return;
                 if(!err) {
-                    [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Auto-ejected up-to-date Guest Tools ISO from slot %lu\n",(unsigned long)slot] dataUsingEncoding:NSUTF8StringEncoding]];
+                    [s.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Auto-ejected up-to-date Guest Tools ISO from slot %lu\n",(unsigned long)slot] dataUsingEncoding:NSUTF8StringEncoding]];
                 } else {
-                    [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Auto-eject Guest Tools ISO skipped: %@\n",err.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+                    [s.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Auto-eject Guest Tools ISO skipped: %@\n",err.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
                 }
             }];
             break;
@@ -7512,7 +7512,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     self.windowsUpdatesInstallInFlight=YES;
     [self dismissWindowsBannerWithID:@"virtiofs-kb4474419-repair" invokeDismissBlock:NO];
-    [self.log writeData:[@"\n[Virtual Aero Glass] Starting Windows 7 SP1 required updates download (KB4490628/KB4474419/KB3140245)…\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    [self.log writeData:[@"\n[Longmode] Starting Windows 7 SP1 required updates download (KB4490628/KB4474419/KB3140245)…\n" dataUsingEncoding:NSUTF8StringEncoding]];
     __weak VIMSession *weakSelf=self;
     __block NSTimeInterval lastBannerUpdate=0;
     __block BOOL lastRetrying=NO;
@@ -7619,7 +7619,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                             if(rebootReq&&doneS.task.running&&doneS.windowsAgent.isConnected) {
                                 NSAlert *alert=[NSAlert new];
                                 alert.messageText=VIMLocalized(@"session.win7-updates.reboot-title", @"Updates installed — restart Windows to enable fast shared folders");
-                                alert.informativeText=VIMLocalized(@"session.win7-updates.reboot-detail", @"Virtual Aero Glass will finish setting up fast shared folders automatically after Windows restarts.");
+                                alert.informativeText=VIMLocalized(@"session.win7-updates.reboot-detail", @"Longmode will finish setting up fast shared folders automatically after Windows restarts.");
                                 [alert addButtonWithTitle:VIMLocalized(@"session.restart-now", @"Restart Now")];
                                 [alert addButtonWithTitle:VIMLocalized(@"common.later", @"Later")];
                                 VIMPresentAlert(alert,doneS.window,^(NSModalResponse resp){
@@ -7825,7 +7825,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 live.windowsSharesLastError=nil;
             } else {
                 live.windowsSharesLastError=err;
-                [live.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Shared folders sync failed (attempt %lu): %@\n",(unsigned long)(live.windowsSharesRetryCount+1),err?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+                [live.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Shared folders sync failed (attempt %lu): %@\n",(unsigned long)(live.windowsSharesRetryCount+1),err?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
                 if(!live.windowsSharesSyncPending&&enabled&&live.windowsSharesRetryCount<4&&live.task.running&&live.windowsAgent.isConnected) {
                     live.windowsSharesRetryCount++;
                     NSTimeInterval backoff=3.0*(double)(1UL<<(live.windowsSharesRetryCount-1));
@@ -7864,7 +7864,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }
         if(qmpErr) {
             s.windowsSharesLastError=qmpErr.localizedDescription;
-            [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] QMP virtiofs-update-shares failed: %@\n",qmpErr.localizedDescription?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+            [s.log writeData:[[NSString stringWithFormat:@"\n[Longmode] QMP virtiofs-update-shares failed: %@\n",qmpErr.localizedDescription?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
             [s completeCurrentSharesSyncWithOK:NO error:qmpErr.localizedDescription completion:completion];
             return;
         }
@@ -8320,7 +8320,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         VIMProbeWindowsArchitecture(self.control,^(NSString *arch){
             VIMSession *s=archWeak;
             if(!s||!s.log)return;
-            [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Probed Windows kernel architecture before mounting Guest Tools: %@\n",arch?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+            [s.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Probed Windows kernel architecture before mounting Guest Tools: %@\n",arch?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
         });
     }
     for(NSDictionary *img in [VIMSession connectedImagesForMachine:self.machine]) {
@@ -8618,7 +8618,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     };
     if(!path.length){apply(nil);return;}
     NSString *qemuImg=[VIMMachine resolvedQemuImgPath];
-    if(!qemuImg.length){completion(VIMSessionError(VIMLocalized(@"session.open-the-complete-virtual-intel-mac-app-to-connect-disk", @"Open the complete Virtual Aero Glass app to connect disk images.")));return;}
+    if(!qemuImg.length){completion(VIMSessionError(VIMLocalized(@"session.open-the-complete-virtual-intel-mac-app-to-connect-disk", @"Open the complete Longmode app to connect disk images.")));return;}
     VIMCheckOpticalImage(path,format,qemuImg,apply);
 }
 - (void)ensureImageDevice:(NSUInteger)slot format:(NSString *)format completion:(void (^)(NSError *))completion {
@@ -8782,7 +8782,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     BOOL repair=[NSFileManager.defaultManager fileExistsAtPath:journal.path];
     NSAlert *alert=[NSAlert new];alert.messageText=repair?VIMLocalized(@"session.repair-graphics-support", @"Repair graphics support?"):VIMLocalized(@"session.finish-graphics-setup", @"Finish graphics setup?");
     VIMSetInstallerAlertIcon(alert,self.machine.guest);
-    alert.informativeText=repair?VIMLocalized(@"session.save-your-work-first-we-ll-check-the-previous-installation", @"Save your work first. We’ll check the previous installation, retain its recovery records, and prepare fresh graphics support for this macOS build. Keep this Mac running until repair finishes, then restart it. An unfinished or uncertain installation will not be replaced."):VIMLocalized(@"session.save-your-work-in-this-mac-first-virtual-intel-mac", @"Save your work in this Mac first. Virtual Aero Glass will prepare and install its graphics support. This can take several minutes. Keep this Mac running until setup finishes, then shut it down and open it again.");
+    alert.informativeText=repair?VIMLocalized(@"session.save-your-work-first-we-ll-check-the-previous-installation", @"Save your work first. We’ll check the previous installation, retain its recovery records, and prepare fresh graphics support for this macOS build. Keep this Mac running until repair finishes, then restart it. An unfinished or uncertain installation will not be replaced."):VIMLocalized(@"session.save-your-work-in-this-mac-first-virtual-intel-mac", @"Save your work in this Mac first. Longmode will prepare and install its graphics support. This can take several minutes. Keep this Mac running until setup finishes, then shut it down and open it again.");
     [alert addButtonWithTitle:repair?VIMLocalized(@"ui.repair", @"Repair"):VIMLocalized(@"session.finish-setup", @"Finish Setup")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
         if(response!=NSAlertFirstButtonReturn||!self.task.running)return;
@@ -8871,7 +8871,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                         self.shutdownRequested=NO;self.shutdownButton.enabled=YES;
                         self.guestStatus.stringValue=VIMLocalized(@"session.windows-shutdown-failed", @"The shutdown request couldn’t be sent. Choose Shut Down inside Windows, or use Force Stop.");
                         self.guestStatus.toolTip=error.localizedDescription;
-                        [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] ACPI shutdown failed: %@\n",error.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+                        [self.log writeData:[[NSString stringWithFormat:@"\n[Longmode] ACPI shutdown failed: %@\n",error.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
                         return;
                     }
                     self.guestStatus.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.is-shutting-down", @"%@ is shutting down…"),VIMOperatingSystemName(self.machine.guest)];
@@ -10169,7 +10169,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // with a ~5s timeout even on a blank disk. Pulse Space via QMP while Express Overlay locks
     // user input so OVMF never drops to Shell>, stopping as soon as boot.wim starts reading.
     self.expressOVMFCDKeyTicks=0;
-    if(self.log)[self.log writeData:[@"\n[Virtual Aero Glass] OVMF Express first boot: arming cdboot.efi Space key pulse\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    if(self.log)[self.log writeData:[@"\n[Longmode] OVMF Express first boot: arming cdboot.efi Space key pulse\n" dataUsingEncoding:NSUTF8StringEncoding]];
     __weak VIMSession *weakSelf=self;
     NSDate *firstFire=[NSDate dateWithTimeIntervalSinceNow:1.5];
     self.expressOVMFCDKeyTimer=[[NSTimer alloc] initWithFireDate:firstFire interval:1.0 repeats:YES block:^(NSTimer *timer){
@@ -10267,7 +10267,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if([st.phase isEqualToString:VIMExpressPhaseEnablingAero]&&
        self.expressAeroPhaseStartedUptime>0&&(now-self.expressAeroPhaseStartedUptime)>=360.0) {
         if(!self.expressReadyTransitionStarted) {
-            if(self.log)[self.log writeData:[@"\n[Virtual Aero Glass] Express Aero check timed out after 360s; completing with fallback.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+            if(self.log)[self.log writeData:[@"\n[Longmode] Express Aero check timed out after 360s; completing with fallback.\n" dataUsingEncoding:NSUTF8StringEncoding]];
             [self beginExpressReadyTransitionWithAeroFallback:YES aeroEnabled:NO];
         }
         return;
@@ -10510,9 +10510,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         s.expressEarlyMediaPurgeInFlight=NO;
         NSError *retireErr=nil;
         if([s.machine retireWindowsExpressMedia:&retireErr]) {
-            if(s.log)[s.log writeData:[@"\n[Virtual Aero Glass] Guest staged Express files locally; purged State/express-setup.iso.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+            if(s.log)[s.log writeData:[@"\n[Longmode] Guest staged Express files locally; purged State/express-setup.iso.\n" dataUsingEncoding:NSUTF8StringEncoding]];
         } else if(retireErr&&s.log) {
-            [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Express media early purge deferred: %@\n",retireErr.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+            [s.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Express media early purge deferred: %@\n",retireErr.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
         }
     };
     if(self.expressSetupISOAttached&&self.control) {
@@ -10641,9 +10641,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                                                             didEjectInstallerISO:&didEjectInstallerISO
                                                                            error:&cleanupErr];
         if(cleanupErr&&s.log) {
-            [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Express completion note: %@\n",cleanupErr.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+            [s.log writeData:[[NSString stringWithFormat:@"\n[Longmode] Express completion note: %@\n",cleanupErr.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
         } else if(s.log) {
-            [s.log writeData:[@"\n[Virtual Aero Glass] Express setup completed cleanly.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+            [s.log writeData:[@"\n[Longmode] Express setup completed cleanly.\n" dataUsingEncoding:NSUTF8StringEncoding]];
         }
         if(didEjectInstallerISO&&s.control) {
             NSString *slot0Device=VIMImageSlotDevice(0,s.insertedMediaFormat);

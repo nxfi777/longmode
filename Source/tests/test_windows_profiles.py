@@ -935,9 +935,9 @@ class WindowsProfilesTests(unittest.TestCase):
         self.assertIn("if(!windowsGuest&&[config[@\"SSHEnabled\"] boolValue])", session_m)
         self.assertIn("if(!windowsGuest&&[config[@\"FileSharingEnabled\"] boolValue])", session_m)
         # Runtime helpers must carry stable codesign identifiers and app plist declares Local Network usage.
-        self.assertIn("'--identifier', 'com.hongyus.virtualaeroglass.qemu'", packager_py)
-        self.assertIn("'--identifier', 'com.hongyus.virtualaeroglass.qemu-img'", packager_py)
-        self.assertIn("'--identifier', 'com.hongyus.virtualaeroglass.virgl-render-server'", packager_py)
+        self.assertIn("'--identifier', 'dev.longmode.qemu'", packager_py)
+        self.assertIn("'--identifier', 'dev.longmode.qemu-img'", packager_py)
+        self.assertIn("'--identifier', 'dev.longmode.virgl-render-server'", packager_py)
         self.assertIn("NSLocalNetworkUsageDescription", info_plist)
         # selectPointerDeviceWithCompletion must always invoke completion on stale/stopped paths.
         self.assertIn(

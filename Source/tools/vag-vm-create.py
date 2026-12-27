@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Virtual Aero Glass universal Windows VM creator & Golden Base lifecycle CLI.
+"""Longmode universal Windows VM creator & Golden Base lifecycle CLI.
 
 Uses a continuous NT (major, minor, build) + architecture capability model
 isomorphic to Source/VirtualIntelMac/VIMWindowsProfiles.h — supporting
@@ -63,7 +63,7 @@ from vag_iso_inspect import (  # noqa: E402
 )
 
 
-DEFAULT_LIBRARY = Path.home() / "Library" / "Application Support" / "Virtual Aero Glass"
+DEFAULT_LIBRARY = Path.home() / "Library" / "Application Support" / "Longmode"
 DEFAULT_UPDATES_CACHE = DEFAULT_LIBRARY / "UpdatesCache"
 DEFAULT_UPDATES_CATALOG = SCRIPT_DIR.parent / "support" / "windows-updates-catalog.json"
 EXPRESS_TEMPLATES_DIR = SCRIPT_DIR / "ExpressInstall"
@@ -1119,7 +1119,7 @@ def build_autounattend_xml(
       <UserData>
         <AcceptEula>true</AcceptEula>
         <FullName>{_xe(username)}</FullName>
-        <Organization>Virtual Aero Glass</Organization>
+        <Organization>Longmode</Organization>
         <ProductKey>
           <Key>{_xe(product_key)}</Key>
           <WillShowUI>OnError</WillShowUI>
@@ -1690,20 +1690,20 @@ def find_app_binary(override: Optional[Path] = None) -> Path:
     candidates: List[Path] = []
     if override:
         p = override.expanduser().resolve()
-        if p.is_dir() and (p / "Contents" / "MacOS" / "Virtual Aero Glass").is_file():
-            return p / "Contents" / "MacOS" / "Virtual Aero Glass"
+        if p.is_dir() and (p / "Contents" / "MacOS" / "Longmode").is_file():
+            return p / "Contents" / "MacOS" / "Longmode"
         if p.is_file():
             return p
-        raise FileNotFoundError(f"Virtual Aero Glass app/binary not found at {p}")
+        raise FileNotFoundError(f"Longmode app/binary not found at {p}")
     candidates.extend([
-        REPO_ROOT / "Source" / "Build" / "Products" / "Virtual Aero Glass.app" / "Contents" / "MacOS" / "Virtual Aero Glass",
-        REPO_ROOT / "Source" / "Build" / "App" / "Build" / "Products" / "Debug" / "Virtual Aero Glass.app" / "Contents" / "MacOS" / "Virtual Aero Glass",
-        Path("/Applications/Virtual Aero Glass.app/Contents/MacOS/Virtual Aero Glass"),
+        REPO_ROOT / "Source" / "Build" / "Products" / "Longmode.app" / "Contents" / "MacOS" / "Longmode",
+        REPO_ROOT / "Source" / "Build" / "App" / "Build" / "Products" / "Debug" / "Longmode.app" / "Contents" / "MacOS" / "Longmode",
+        Path("/Applications/Longmode.app/Contents/MacOS/Longmode"),
     ])
     for cand in candidates:
         if cand.is_file():
             return cand
-    raise FileNotFoundError("Could not locate Virtual Aero Glass.app; pass --app.")
+    raise FileNotFoundError("Could not locate Longmode.app; pass --app.")
 
 
 def build_launch_command(
@@ -1713,7 +1713,7 @@ def build_launch_command(
     foreground: bool = False,
     diag_dir: Optional[Path] = None,
 ) -> List[str]:
-    """Build Virtual Aero Glass launch argv; defaults to --background so automation never steals focus."""
+    """Build Longmode launch argv; defaults to --background so automation never steals focus."""
     cmd = [str(app_binary), "--open-vm", str(vm_bundle.resolve()), "--development-no-power-confirmation"]
     if not foreground:
         cmd.append("--background")
@@ -1730,8 +1730,8 @@ def find_qemu_img(override: Optional[Path] = None) -> Path:
         return p
     candidates = [
         REPO_ROOT / "Source" / "Build" / "QEMU-arm64" / "qemu-img",
-        REPO_ROOT / "Source" / "Build" / "App" / "Virtual Aero Glass.app" / "Contents" / "Resources" / "Runtime" / "bin" / "qemu-img",
-        Path("/Applications/Virtual Aero Glass.app/Contents/Resources/Runtime/bin/qemu-img"),
+        REPO_ROOT / "Source" / "Build" / "App" / "Longmode.app" / "Contents" / "Resources" / "Runtime" / "bin" / "qemu-img",
+        Path("/Applications/Longmode.app/Contents/Resources/Runtime/bin/qemu-img"),
     ]
     for cand in candidates:
         if cand.is_file():
@@ -1747,7 +1747,7 @@ def find_qemu_img(override: Optional[Path] = None) -> Path:
 def find_default_guest_tools() -> Optional[Path]:
     candidates = [
         REPO_ROOT / "Source" / "Build" / "Win7-Drivers" / "VirtualAeroGlassTools.iso",
-        REPO_ROOT / "Source" / "Build" / "App" / "Virtual Aero Glass.app" / "Contents" / "Resources" / "VirtualAeroGlassTools.iso",
+        REPO_ROOT / "Source" / "Build" / "App" / "Longmode.app" / "Contents" / "Resources" / "VirtualAeroGlassTools.iso",
     ]
     for cand in candidates:
         if cand.is_file():
@@ -2191,7 +2191,7 @@ def _lookup_catalog_dialog_url(
             data=body,
             headers={
                 "Content-Type": "application/x-www-form-urlencoded",
-                "User-Agent": "VirtualAeroGlass/1.0",
+                "User-Agent": "Longmode/1.0",
             },
             method="POST",
         )
@@ -2269,7 +2269,7 @@ def _download_single_url_to_cache(
         except FileNotFoundError:
             pass
 
-        headers = {"User-Agent": "VirtualAeroGlass/1.0", "Accept-Encoding": "identity"}
+        headers = {"User-Agent": "Longmode/1.0", "Accept-Encoding": "identity"}
         if resume_offset > 0:
             headers["Range"] = f"bytes={resume_offset}-"
         req = urllib.request.Request(url, headers=headers)
@@ -4209,7 +4209,7 @@ def cmd_reset_overlay(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vag-vm-create",
-        description="Virtual Aero Glass universal Windows VM creator & Golden Base lifecycle CLI",
+        description="Longmode universal Windows VM creator & Golden Base lifecycle CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -4225,7 +4225,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--guest", choices=VALID_GUESTS, default=None, help="Guest family (when omitting --iso)")
     p_cr.add_argument("--arch", choices=VALID_ARCHES, default=None, help="Guest architecture (also selects arch on AIO ISOs)")
     p_cr.add_argument("--build", type=str, default=None, help="NT version ('6.4.9841', '10.0.26100'), build, or alias")
-    p_cr.add_argument("--library", type=Path, default=DEFAULT_LIBRARY, help="Virtual Aero Glass library root")
+    p_cr.add_argument("--library", type=Path, default=DEFAULT_LIBRARY, help="Longmode library root")
     p_cr.add_argument("--edition", type=str, default="auto", help="WIM edition selector: auto, index, or SKU")
     p_cr.add_argument("--express", dest="express", action="store_true", default=True, help="Generate Express Setup media (default)")
     p_cr.add_argument("--no-express", dest="express", action="store_false", help="Skip Express Setup media generation")
@@ -4288,7 +4288,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--updates-cache-dir",
         type=Path,
         default=None,
-        help="Override persistent Windows UpdatesCache directory (default: ~/Library/Application Support/Virtual Aero Glass/UpdatesCache)",
+        help="Override persistent Windows UpdatesCache directory (default: ~/Library/Application Support/Longmode/UpdatesCache)",
     )
     p_cr.add_argument(
         "--updates-seed-dir",
@@ -4313,21 +4313,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument(
         "--launch",
         action="store_true",
-        help="Launch the newly created VM in Virtual Aero Glass (defaults to --background)",
+        help="Launch the newly created VM in Longmode (defaults to --background)",
     )
     p_cr.add_argument(
         "--foreground",
         action="store_true",
         help="With --launch, bring the VM window to foreground instead of --background",
     )
-    p_cr.add_argument("--app", type=Path, default=None, help="Optional path to Virtual Aero Glass.app for --launch")
+    p_cr.add_argument("--app", type=Path, default=None, help="Optional path to Longmode.app for --launch")
     p_cr.add_argument("--diag-dir", type=Path, default=None, help="Optional --guest-diagnostics dir for --launch")
     p_cr.add_argument("--json", action="store_true", help="Emit JSON output")
     p_cr.set_defaults(func=cmd_create)
 
     p_ba = sub.add_parser("batch", help="Scan a directory of Windows ISOs and inspect or batch-create VMs")
     p_ba.add_argument("--iso-dir", type=Path, required=True, help="Directory containing Windows ISOs")
-    p_ba.add_argument("--library", type=Path, default=DEFAULT_LIBRARY, help="Virtual Aero Glass library root")
+    p_ba.add_argument("--library", type=Path, default=DEFAULT_LIBRARY, help="Longmode library root")
     p_ba.add_argument("--arch", type=str, default="x86,x64", help="Comma-separated target architectures")
     p_ba.add_argument("--guests", type=str, default=None, help="Optional comma-separated guest family filter")
     p_ba.add_argument("--express", dest="express", action="store_true", default=True)

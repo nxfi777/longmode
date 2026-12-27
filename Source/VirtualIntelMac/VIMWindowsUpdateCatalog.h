@@ -62,7 +62,7 @@ extern NSString *const VIMWindowsUpdateSummaryReasonKey;
 @end
 
 /// Manages the Microsoft Update Catalog manifest, persistent local cache
-/// (`~/Library/Application Support/Virtual Aero Glass/UpdatesCache/`),
+/// (`~/Library/Application Support/Longmode/UpdatesCache/`),
 /// strict HTTPS/SHA-256 downloads, explicit seed imports, and pure-MSU
 /// transient `VAGWindowsUpdates.iso` assembly.
 ///
@@ -84,7 +84,7 @@ extern NSString *const VIMWindowsUpdateSummaryReasonKey;
 /// Persistent cache directory:
 /// 1. `NSUserDefaults` `VIMWindowsUpdatesCachePath`
 /// 2. `VAG_WINDOWS_UPDATES_DIR` environment variable
-/// 3. `~/Library/Application Support/Virtual Aero Glass/UpdatesCache`
+/// 3. `~/Library/Application Support/Longmode/UpdatesCache`
 /// Marked with `NSURLIsExcludedFromBackupKey = @YES`.
 + (NSURL *)cacheDirectoryURL;
 + (NSURL *)cachedFileURLForEntry:(VIMWindowsUpdateEntry *)entry

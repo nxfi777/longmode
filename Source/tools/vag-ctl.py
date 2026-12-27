@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Multi-VM control CLI wrapping Virtual Aero Glass --guest-diagnostics-root.
+"""Multi-VM control CLI wrapping Longmode --guest-diagnostics-root.
 
 Communicates exclusively through the host app's file-based Channel A diagnostics
 protocol (ROOT/<MACHINE_IDENTIFIER>/{Session,Request,Running,Result}.json and
 Frame.png). Never opens a competing QMP or guest-agent socket.
 
 Background policy:
-  - Always launch Virtual Aero Glass with `--background --development-no-power-confirmation`
+  - Always launch Longmode with `--background --development-no-power-confirmation`
     (or `open -g -j -n ... --args ... --background`) during automated testing so the VM
     never steals macOS foreground focus.
   - QMP input-sequence and occluded Metal framebuffer capture work completely in the
@@ -251,7 +251,7 @@ def resolve_vm_diag_dir(
     if not vms:
         raise VagCtlError(
             f"No active VM sessions found under {diag_root}. "
-            "Launch Virtual Aero Glass.app with --guest-diagnostics-root <DIR>."
+            "Launch Longmode.app with --guest-diagnostics-root <DIR>."
         )
 
     if not vm_selector:
@@ -926,7 +926,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="vag-ctl.py",
-        description="Multi-VM Channel A diagnostics & control CLI for Virtual Aero Glass.",
+        description="Multi-VM Channel A diagnostics & control CLI for Longmode.",
     )
     p.add_argument(
         "--diag-root",

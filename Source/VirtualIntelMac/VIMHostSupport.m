@@ -1,3 +1,4 @@
+#import "VIMProject.h"
 #import "VIMLocalization.h"
 #import "VIMHostSupport.h"
 #import "VIMAlerts.h"
@@ -78,13 +79,13 @@ NSString *VIMHostUpdateNoticeForGuest(NSOperatingSystemVersion version,NSString 
     NSString *number=[NSString stringWithFormat:@"%ld",version.majorVersion];
     if(version.minorVersion||version.patchVersion)number=[number stringByAppendingFormat:@".%ld",version.minorVersion];
     if(version.patchVersion)number=[number stringByAppendingFormat:@".%ld",version.patchVersion];
-    return [NSString stringWithFormat:VIMLocalized(@"hostsupport.virtual-intel-mac-requires-an-update-for-macos", @"Virtual Aero Glass requires an update for macOS %@."),number];
+    return [NSString stringWithFormat:VIMLocalized(@"hostsupport.virtual-intel-mac-requires-an-update-for-macos", @"Longmode requires an update for macOS %@."),number];
 }
 void VIMPresentHostUpdateRequiredAlert(NSString *notice,NSWindow *window) {
     NSAlert *alert=[NSAlert new];alert.messageText=notice;
-    alert.informativeText=VIMLocalized(@"app.check-the-virtual-intel-mac-releases-page-for-a-version", @"Check the Virtual Aero Glass releases page for a version compatible with this Mac.");
+    alert.informativeText=VIMLocalized(@"app.check-the-virtual-intel-mac-releases-page-for-a-version", @"Check the Longmode releases page for a version compatible with this Mac.");
     [alert addButtonWithTitle:VIMLocalized(@"app.check-for-updates", @"Check for Updates")];[alert addButtonWithTitle:VIMLocalized(@"app.not-now", @"Not Now")];
     VIMPresentAlert(alert,window,^(NSModalResponse response){
-        if(response==NSAlertFirstButtonReturn)[NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases"]];
+        if(response==NSAlertFirstButtonReturn)[NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:VIMProjectURL @"/releases"]];
     });
 }

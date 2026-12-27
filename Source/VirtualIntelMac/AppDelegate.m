@@ -1,6 +1,7 @@
 #import "VIMLocalization.h"
 #import "AppDelegate.h"
 #import "VIMUpdateChecker.h"
+#import "VIMProject.h"
 #import "VIMLibraryLocation.h"
 #import "VIMLibraryViewController.h"
 #import "VIMSession.h"
@@ -173,7 +174,7 @@
         backing:NSBackingStoreBuffered defer:NO];
     self.window.releasedWhenClosed = NO;
     self.libraryController = [VIMLibraryViewController new];
-    self.window.title = @"Virtual Aero Glass";
+    self.window.title = @"Longmode";
     self.window.excludedFromWindowsMenu=YES;
     self.window.collectionBehavior=(self.window.collectionBehavior&~(NSWindowCollectionBehaviorFullScreenPrimary|NSWindowCollectionBehaviorFullScreenAuxiliary))|NSWindowCollectionBehaviorFullScreenNone;
     self.window.contentViewController = self.libraryController;
@@ -193,9 +194,9 @@
     d3dmetalSetup.target=self;[appMenu insertItem:d3dmetalSetup atIndex:MIN(3,appMenu.numberOfItems)];
     NSMenuItem *check = [[NSMenuItem alloc] initWithTitle:VIMLocalized(@"app.check-for-updates-2", @"Check for Updates…")
         action:@selector(checkForUpdates:) keyEquivalent:@""];
-    check.target = self; [appMenu insertItem:check atIndex:MIN(2, appMenu.numberOfItems)];
+    check.target = self; if(VIMUpdateChecker.available)[appMenu insertItem:check atIndex:MIN(2, appMenu.numberOfItems)];
     NSMenu *help = [[NSMenu alloc] initWithTitle:VIMLocalized(@"app.help", @"Help")];
-    [help addItemWithTitle:VIMLocalized(@"app.project-menu", @"Virtual Aero Glass Project") action:@selector(visitProject:) keyEquivalent:@""].target = self;
+    [help addItemWithTitle:VIMLocalized(@"app.project-menu", @"Longmode Project") action:@selector(visitProject:) keyEquivalent:@""].target = self;
     [help addItemWithTitle:VIMLocalized(@"app.report-an-issue", @"Report an Issue…") action:@selector(reportIssue:) keyEquivalent:@""].target = self;
     NSMenuItem *helpItem = nil;
     for (NSMenuItem *item in NSApp.mainMenu.itemArray) if (item.submenu == NSApp.helpMenu) helpItem = item;
@@ -230,6 +231,7 @@
     NSUInteger installerDownload=[arguments indexOfObject:@"--download-installer"];
     if(installerDownload!=NSNotFound&&installerDownload+1<arguments.count)
         [VIMNewMachineWindow downloadInstallerForGuest:arguments[installerDownload+1]];
+    if(VIMUpdateChecker.available)
     if(![arguments containsObject:@"--background"]) {
         self.updateTimer = [NSTimer scheduledTimerWithTimeInterval:3600 repeats:YES block:^(NSTimer *timer) {
             [self.updateChecker checkManually:NO];
@@ -332,8 +334,8 @@
     }
     int translated=0;size_t translatedSize=sizeof(translated);
     if(sysctlbyname("sysctl.proc_translated",&translated,&translatedSize,NULL,0)==0&&translated) {
-        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.turn-off-rosetta-for-virtual-intel-mac", @"Turn off Rosetta for Virtual Aero Glass");
-        alert.informativeText=VIMLocalized(@"app.virtual-intel-mac-needs-to-run-natively-on-this-apple", @"Virtual Aero Glass needs to run natively on this Apple silicon Mac. Quit the app, select it in Finder, and choose File → Get Info. Turn off “Open using Rosetta”, then open the app again.");
+        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.turn-off-rosetta-for-virtual-intel-mac", @"Turn off Rosetta for Longmode");
+        alert.informativeText=VIMLocalized(@"app.virtual-intel-mac-needs-to-run-natively-on-this-apple", @"Longmode needs to run natively on this Apple silicon Mac. Quit the app, select it in Finder, and choose File → Get Info. Turn off “Open using Rosetta”, then open the app again.");
         [alert addButtonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder")];[alert addButtonWithTitle:VIMLocalized(@"app.not-now", @"Not Now")];
         VIMPresentAlert(alert,NSApp.mainWindow,^(NSModalResponse response){if(response==NSAlertFirstButtonReturn)[NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[NSBundle.mainBundle.bundleURL]];});
     }
@@ -393,7 +395,7 @@
     for(NSURL *URL in URLs) {
         NSError *error=nil;
         if(!URL.isFileURL||![URL.pathExtension.lowercaseString isEqual:@"vintelmac"]) {
-            error=[NSError errorWithDomain:@"VirtualIntelMac.Documents" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"app.choose-a-virtual-intel-mac-package-vintelmac", @"Choose a Virtual Aero Glass package (.vintelmac).")}];
+            error=[NSError errorWithDomain:@"VirtualIntelMac.Documents" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"app.choose-a-virtual-intel-mac-package-vintelmac", @"Choose a Longmode package (.vintelmac).")}];
         } else {
             [self.libraryController registerPackageURL:URL];
             VIMMachine *machine=[VIMMachine loadURL:URL error:&error];
@@ -652,8 +654,8 @@
         NSStackView *checkRow=[NSStackView stackViewWithViews:@[check,self.updateResult]];checkRow.spacing=10;checkRow.alignment=NSLayoutAttributeCenterY;
         NSButton *diagnostics=[NSButton buttonWithTitle:VIMLocalized(@"app.export-diagnostics", @"Export Diagnostics…") target:self action:@selector(exportDiagnostics:)];
         NSStackView *library=[NSStackView stackViewWithViews:[libraryControls arrayByAddingObjectsFromArray:@[libraryActions,explanation]]];library.orientation=NSUserInterfaceLayoutOrientationVertical;library.alignment=NSLayoutAttributeLeading;library.spacing=8;
-        NSStackView *updateGroup=[NSStackView stackViewWithViews:@[updates,autoDownload,prereleases,versionLabel,checkRow]];updateGroup.orientation=NSUserInterfaceLayoutOrientationVertical;updateGroup.alignment=NSLayoutAttributeLeading;updateGroup.spacing=8;
-        NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:VIMLocalized(@"app.virtual-machines-folder-label", @"Virtual Machines folder:")],library],@[[NSTextField labelWithString:VIMLocalized(@"app.updates", @"Updates:")],updateGroup],@[[NSTextField labelWithString:VIMLocalized(@"app.support", @"Support:")],diagnostics]]];
+        NSStackView *updateGroup=[NSStackView stackViewWithViews:VIMUpdateChecker.available?@[updates,autoDownload,prereleases,versionLabel,checkRow]:@[versionLabel]];updateGroup.orientation=NSUserInterfaceLayoutOrientationVertical;updateGroup.alignment=NSLayoutAttributeLeading;updateGroup.spacing=8;
+        NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:VIMLocalized(@"app.virtual-machines-folder-label", @"Virtual Machines folder:")],library],@[[NSTextField labelWithString:VIMUpdateChecker.available?VIMLocalized(@"app.updates", @"Updates:"):VIMLocalized(@"app.version-label", @"Version:")],updateGroup],@[[NSTextField labelWithString:VIMLocalized(@"app.support", @"Support:")],diagnostics]]];
         grid.columnSpacing=14;grid.rowSpacing=24;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:0].width=150;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
         for(NSInteger row=0;row<3;row++)[grid rowAtIndex:row].yPlacement=NSGridCellPlacementTop;
         [grid rowAtIndex:2].yPlacement=NSGridCellPlacementCenter;
@@ -773,10 +775,11 @@
         developers[0][0],developers[1][0],developers[2][0],developers[3][0],developers[4][0],developers[5][0],developers[6][0]];
     NSString *projectLink=VIMLocalized(@"app.project-on-github", @"Project on GitHub");
     NSString *winfspNotice=@"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos";
-    NSString *creditText=[NSString stringWithFormat:VIMLocalized(@"appdelegate.about-credits-winfsp", @"Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, KosmicKrisp, virglrenderer, viogpu-wddm, swtpm, and WinFsp\n%@\n%@"),contributorLine,winfspNotice,projectLink];
+    NSString *creditText=[NSString stringWithFormat:VIMLocalized(@"appdelegate.about-credits-winfsp", @"Based on Virtual Aero Glass by HongyuS, Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, KosmicKrisp, virglrenderer, viogpu-wddm, swtpm, and WinFsp\n%@\n%@"),contributorLine,winfspNotice,projectLink];
     NSMutableAttributedString *credits=[[NSMutableAttributedString alloc] initWithString:creditText
         attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12],NSForegroundColorAttributeName:NSColor.labelColor,NSParagraphStyleAttributeName:paragraph,NSUnderlineStyleAttributeName:@0}];
-    NSArray *links=@[@[@"HongyuS",@"https://github.com/HongyuS"],
+    NSArray *links=@[@[@"Virtual Aero Glass",@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon"],
+        @[@"HongyuS",@"https://github.com/HongyuS"],
         @[@"nfzerox",@"https://github.com/nfzerox"],
         @[@"Sam Henri Gold",@"https://github.com/samhenrigold"],
         @[@"DXMT",@"https://github.com/HongyuS/dxmt"],
@@ -785,12 +788,12 @@
         @[@"viogpu-wddm",@"https://github.com/virtio-win/kvm-guest-drivers-windows"],
         @[@"swtpm",@"https://github.com/stefanberger/swtpm"],
         @[winfspNotice,@"https://github.com/winfsp/winfsp"],
-        @[projectLink,@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon"]];
+        @[projectLink,VIMProjectURL]];
     for(NSArray *entry in [links arrayByAddingObjectsFromArray:developers]) {
         NSRange range=[credits.string rangeOfString:entry[0]];
         if(range.location!=NSNotFound)[credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:entry[1]] range:range];
     }
-    [NSApp orderFrontStandardAboutPanelWithOptions:@{NSAboutPanelOptionApplicationName:@"Virtual Aero Glass",NSAboutPanelOptionCredits:credits}];
+    [NSApp orderFrontStandardAboutPanelWithOptions:@{NSAboutPanelOptionApplicationName:@"Longmode",NSAboutPanelOptionCredits:credits}];
 }
 - (void)updateResultChanged:(NSNotification *)notification {
     self.updateResult.stringValue=[NSUserDefaults.standardUserDefaults stringForKey:@"VIMLastUpdateResult"]?:@"";
@@ -823,10 +826,10 @@
     [self.updateChecker refreshStatusForChannelChange];
 }
 - (void)visitProject:(id)sender {
-    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon"]];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:VIMProjectURL]];
 }
 - (void)reportIssue:(id)sender {
-    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/issues?q=is%3Aissue"]];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:VIMProjectURL @"/issues?q=is%3Aissue"]];
 }
 
 

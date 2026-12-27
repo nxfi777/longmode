@@ -1189,7 +1189,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     struct stat lockInfo;
     if(sessionFD<0||fstat(sessionFD,&lockInfo)||!S_ISREG(lockInfo.st_mode)||lockInfo.st_nlink!=1||flock(sessionFD,LOCK_EX|LOCK_NB)) {
         if(sessionFD>=0)close(sessionFD);
-        return Fail(error,VIMLocalized(@"library.shut-down-the-virtual-mac-and-close-any-other-virtual", @"Shut down the virtual machine and close any other Virtual Aero Glass session using it, then try again."));
+        return Fail(error,VIMLocalized(@"library.shut-down-the-virtual-mac-and-close-any-other-virtual", @"Shut down the virtual machine and close any other Longmode session using it, then try again."));
     }
     int configFD=ConfigurationLock(self.URL,error);
     if(configFD<0){close(sessionFD);return NO;}

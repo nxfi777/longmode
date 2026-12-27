@@ -1451,7 +1451,7 @@ def _arch_support_check(arch: str, display_name: str, build: int) -> Tuple[bool,
             "ARM64_NOT_SUPPORTED_ON_X86_EMULATOR",
             (
                 f"Detected ARM64 image ({display_name}, build {build}). "
-                "Virtual Aero Glass emulates x86/x64 Windows only; use Apple Virtualization.framework or UTM for ARM64 Windows."
+                "Longmode emulates x86/x64 Windows only; use Apple Virtualization.framework or UTM for ARM64 Windows."
             ),
         )
     return (

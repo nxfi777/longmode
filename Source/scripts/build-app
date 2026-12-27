@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Virtual Aero Glass.app from VirtualAeroGlass.xcodeproj and package its self-contained runtime."""
+"""Build Longmode.app from VirtualAeroGlass.xcodeproj and package its self-contained runtime."""
 import argparse
 from datetime import datetime
 import hashlib
@@ -82,7 +82,7 @@ def main() -> int:
     xcode_ver_line = xcode_ver_out[0] if xcode_ver_out else 'Xcode (unknown)'
     xcode_major_match = re.search(r'Xcode\s+(\d+)', xcode_ver_line)
     if xcode_major_match and int(xcode_major_match.group(1)) < 26:
-        sys.exit(f'Building Virtual Aero Glass requires Xcode 26 or newer (found {xcode_ver_line}).')
+        sys.exit(f'Building Longmode requires Xcode 26 or newer (found {xcode_ver_line}).')
     sdk_ver = subprocess.check_output(['xcrun', '--show-sdk-version'], text=True).strip()
 
     xcode_cmd = [
@@ -98,7 +98,7 @@ def main() -> int:
         *([f'CURRENT_PROJECT_VERSION={build_number}'] if build_number else []),
         'build',
     ]
-    print(f'Building Virtual Aero Glass ({args.configuration}, {xcode_ver_line}, macOS SDK {sdk_ver})…', flush=True)
+    print(f'Building Longmode ({args.configuration}, {xcode_ver_line}, macOS SDK {sdk_ver})…', flush=True)
     with log_path.open('w') as log_file:
         proc = subprocess.run(xcode_cmd, stdout=log_file, stderr=subprocess.STDOUT)
     if proc.returncode != 0:
@@ -112,7 +112,7 @@ def main() -> int:
             pass
         return proc.returncode
 
-    built_app = derived / 'Build/Products' / args.configuration / 'Virtual Aero Glass.app'
+    built_app = derived / 'Build/Products' / args.configuration / 'Longmode.app'
     if not built_app.is_dir():
         sys.exit(f'Expected built app missing at {built_app}')
 
@@ -149,9 +149,9 @@ def main() -> int:
         if release_dir.suffix == '.app':
             parser.error('With --package-release/--fresh-release, --output must be a directory, not an .app path')
         release_dir.mkdir(parents=True, exist_ok=True)
-        out_app = release_dir / 'Virtual Aero Glass.app'
+        out_app = release_dir / 'Longmode.app'
     else:
-        out_app = args.output.resolve() if args.output else (source / 'Build/Products/Virtual Aero Glass.app')
+        out_app = args.output.resolve() if args.output else (source / 'Build/Products/Longmode.app')
 
     pkg_cmd = [
         sys.executable, str(source / 'scripts/package-vag-runtime.py'),
@@ -182,11 +182,11 @@ def main() -> int:
     subprocess.run(pkg_cmd, check=True)
 
     if package_release:
-        zip_path = release_dir / 'VirtualAeroGlass.zip'
+        zip_path = release_dir / 'Longmode.zip'
         with tempfile.TemporaryDirectory(prefix='vag-zip-') as tmp:
-            stage = Path(tmp) / 'Virtual Aero Glass'
+            stage = Path(tmp) / 'Longmode'
             stage.mkdir(mode=0o755)
-            subprocess.run(['/usr/bin/ditto', '--noextattr', '--noacl', str(out_app), str(stage / 'Virtual Aero Glass.app')], check=True)
+            subprocess.run(['/usr/bin/ditto', '--noextattr', '--noacl', str(out_app), str(stage / 'Longmode.app')], check=True)
             subprocess.run(['/usr/bin/ditto', '-c', '-k', '--sequesterRsrc', str(stage), str(zip_path)], check=True)
         subprocess.run(['/usr/bin/unzip', '-tq', str(zip_path)], check=True)
         sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
@@ -195,12 +195,12 @@ def main() -> int:
         dmg_path = None
         dmg_script = source / 'scripts/build-dmg.py'
         if not args.skip_dmg and dmg_script.is_file():
-            dmg_path = release_dir / 'VirtualAeroGlass.dmg'
+            dmg_path = release_dir / 'Longmode.dmg'
             dmg_cmd = [
                 sys.executable, str(dmg_script),
                 '--app', str(out_app),
                 '--output', str(dmg_path),
-                '--volume-name', 'Virtual Aero Glass',
+                '--volume-name', 'Longmode',
                 '--signing-identity', args.signing_identity or '-',
             ]
             subprocess.run(dmg_cmd, check=True)

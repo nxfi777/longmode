@@ -11,6 +11,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) void (^requestShutdownAll)(void);
 @property(nonatomic, copy, nullable) BOOL (^hasActiveMaintenance)(void);
 
+/// Only a build that names its own releases ("owner/repository" as VIMUpdateRepository in Info.plist) looks for updates.
+/// Without that nothing is asked, and the original's releases are never offered in place of ours.
+@property(class, nonatomic, readonly) BOOL available;
 - (void)checkManually:(BOOL)manual;
 - (void)refreshStatusForChannelChange;
 

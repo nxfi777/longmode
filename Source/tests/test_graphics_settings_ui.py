@@ -269,7 +269,7 @@ def _find_derived_data() -> tuple[Path, str] | None:
                 / "Virtual Aero Glass.build/Objects-normal"
                 / arch
             )
-            app_dir = dd / "Build/Products" / config / "Virtual Aero Glass.app"
+            app_dir = dd / "Build/Products" / config / "Longmode.app"
             settings_obj = obj_dir / "VIMMachineSettings.o"
             en_strings = app_dir / "Contents/Resources/en.lproj/Localizable.strings"
             if not (settings_obj.is_file() and en_strings.is_file()):
@@ -373,7 +373,7 @@ class GraphicsSettingsAppKitLayoutTests(unittest.TestCase):
             / "Virtual Aero Glass.build/Objects-normal"
             / arch
         )
-        app_dir = derived_data / "Build/Products" / config / "Virtual Aero Glass.app"
+        app_dir = derived_data / "Build/Products" / config / "Longmode.app"
         inputs = sorted(str(p) for p in obj_dir.glob("*.o") if p.name != "main.o")
         self.assertTrue(inputs, "Expected compiled app objects")
 
