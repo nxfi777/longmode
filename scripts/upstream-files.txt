@@ -110,6 +110,8 @@
 /Source/vendor/QEMU_UPSTREAM
 /Source/vendor/upstream-sources.json
 /Source/vendor/qemu/
+/Source/vendor/source/VMsvga2/vminclude/vim_gl_headless.h
+/Source/vendor/source/VMsvga2/vminclude/vim_passthrough_opengl.h
 /Source/vendor/usbredir/
 /Source/vendor/win7-drivers/
 /Source/vendor/licenses/Mesa-LICENSE.txt
