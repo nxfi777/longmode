@@ -1,0 +1,22 @@
+#import <Foundation/Foundation.h>
+@class VIMMetalView;
+NS_ASSUME_NONNULL_BEGIN
+/// One helper per connection. All public methods are main-thread only.
+@interface VIMDisplayConnection : NSObject
+@property(nonatomic, readonly) NSString *socketPath;
+/// Optional host renderer capability endpoint; absent on the normal CPU path.
+- (nullable NSString *)enableSurfaceTransportForRendererPID:(pid_t)pid error:(NSError **)error;
+- (void)disableSurfaceTransport;
+/// When YES, incoming shared-memory software frames remain active if the same
+/// producer drops back from Mach IOSurface scanout (e.g. modeset/reboot to VGA).
+@property(nonatomic) BOOL surfaceAllowsSoftwareFallback;
+/// Creates a private listener before QEMU/helper launch. Error callback is main-thread.
+- (nullable instancetype)initWithView:(VIMMetalView *)view
+    failure:(void (^)(NSError *error))failure error:(NSError **)error;
+- (void)stop;
+- (void)requestWidth:(NSUInteger)width height:(NSUInteger)height density:(NSUInteger)density;
+- (void)requestRefreshRateMHz:(NSUInteger)refreshMHz;
+- (void)requestDisplaySleeping:(BOOL)sleeping;
+- (void)requestWindowVisible:(BOOL)visible;
+@end
+NS_ASSUME_NONNULL_END

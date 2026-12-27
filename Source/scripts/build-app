@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Build Virtual Aero Glass.app from VirtualAeroGlass.xcodeproj and package its self-contained runtime."""
+import argparse
+from datetime import datetime
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+if sys.version_info < (3, 12):
+    candidates = [os.environ.get('VIM_BUILD_PYTHON', '')]
+    candidates += [shutil.which('python3.' + str(minor)) or '' for minor in (15, 14, 13, 12)]
+    candidates += [str(Path(prefix) / ('opt/python@3.' + str(minor) + '/bin/python3.' + str(minor)))
+                   for prefix in ('/opt/homebrew', '/usr/local') for minor in (15, 14, 13, 12)]
+    for candidate in candidates:
+        if not candidate or not Path(candidate).is_file():
+            continue
+        if subprocess.run([candidate, '-c', 'import sys;sys.exit(sys.version_info<(3,12))'],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            os.execv(candidate, [candidate, *sys.argv])
+    sys.exit('Building requires Python 3.12 or later.')
+
+
+def main() -> int:
+    source = Path(__file__).resolve().parents[1]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--ui-only', action='store_true', help='Compile only the AppKit app without bundling Runtime')
+    parser.add_argument('--fresh-release', action='store_true', help='Build Release app and package release ZIP, DMG, manifest, and SHA256SUMS')
+    parser.add_argument('--package-release', action='store_true', help='Alias for --fresh-release')
+    parser.add_argument('--skip-dmg', action='store_true', help='Skip building VirtualAeroGlass.dmg during --package-release/--fresh-release')
+    parser.add_argument('--configuration', choices=('Debug', 'Release'), default='Debug')
+    parser.add_argument('--output', type=Path, help='Destination .app path (or folder with --package-release)')
+    parser.add_argument('--qemu-build', type=Path, default=source / 'Build/QEMU-arm64')
+    parser.add_argument('--gpu-build', type=Path, default=source / 'Build/GPU-arm64')
+    parser.add_argument('--build-manifest', type=Path, help='build-manifest.json from build-win7-drivers.ps1 for multi-OS ISO build')
+    parser.add_argument('--win7-drivers', type=Path, help='Pre-signed Win7 driver pkgNNNNN directory')
+    parser.add_argument('--win7-agent', type=Path, help='Pre-built vag-agent.exe path')
+    parser.add_argument('--win7-setup', type=Path, help='Pre-built Setup.exe path')
+    parser.add_argument('--guest-tools-iso', type=Path, help='Pre-built VirtualAeroGlassTools.iso path')
+    parser.add_argument('--tools-version-json', type=Path, help='Pre-built GuestToolsVersion.json metadata path')
+    parser.add_argument('--without-guest-tools', action='store_true')
+    parser.add_argument('--marketing-version', default=os.environ.get('VAG_MARKETING_VERSION', ''),
+                        help='Release SemVer (e.g. 2.4.0 or v2.4.0-beta.1) injected into app Info.plist')
+    parser.add_argument('--build-number', default=os.environ.get('VAG_BUILD_NUMBER', ''),
+                        help='Numeric CFBundleVersion injected into app Info.plist')
+    parser.add_argument('--release-tag', default=os.environ.get('VAG_RELEASE_TAG', ''),
+                        help='Git release tag recorded in release-manifest.json')
+    parser.add_argument('--update-signing-key', type=Path,
+                        default=(Path(os.environ['VAG_UPDATE_SIGNING_KEY']) if os.environ.get('VAG_UPDATE_SIGNING_KEY') else None),
+                        help='Optional ECDSA P-256 PEM private key to sign VirtualAeroGlass.zip in release-manifest.json')
+    parser.add_argument('--update-public-key-spki', default=os.environ.get('VAG_UPDATE_PUBLIC_KEY_SPKI', ''),
+                        help='Optional base64 DER SPKI ECDSA P-256 public key to embed in Info.plist')
+    parser.add_argument('--signing-identity', default=os.environ.get('VIM_CODESIGN_IDENTITY', '-'))
+    args = parser.parse_args()
+
+    release_version = args.marketing_version.strip()
+    if release_version.startswith('v') and len(release_version) > 1 and release_version[1].isdigit():
+        release_version = release_version[1:]
+    if release_version and not re.fullmatch(r'[0-9]{1,9}(\.[0-9]{1,9}){0,3}(-[0-9A-Za-z.-]+)?', release_version):
+        parser.error(f'Invalid --marketing-version: {args.marketing_version}')
+    marketing_core = release_version.split('-', 1)[0] if release_version else ''
+
+    build_number = args.build_number.strip()
+    if build_number and not re.fullmatch(r'[0-9]{1,9}', build_number):
+        parser.error(f'Invalid --build-number: {args.build_number}')
+
+    package_release = args.package_release or args.fresh_release
+    if package_release:
+        if args.ui_only:
+            parser.error('--package-release cannot be combined with --ui-only')
+        args.configuration = 'Release'
+
+    derived = source / 'Build/App'
+    log_path = source / 'Build/build-app.log'
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    xcode_ver_out = subprocess.check_output(['xcodebuild', '-version'], text=True).strip().splitlines()
+    xcode_ver_line = xcode_ver_out[0] if xcode_ver_out else 'Xcode (unknown)'
+    xcode_major_match = re.search(r'Xcode\s+(\d+)', xcode_ver_line)
+    if xcode_major_match and int(xcode_major_match.group(1)) < 26:
+        sys.exit(f'Building Virtual Aero Glass requires Xcode 26 or newer (found {xcode_ver_line}).')
+    sdk_ver = subprocess.check_output(['xcrun', '--show-sdk-version'], text=True).strip()
+
+    xcode_cmd = [
+        'xcodebuild',
+        '-project', str(source / 'VirtualAeroGlass.xcodeproj'),
+        '-scheme', 'Virtual Aero Glass',
+        '-configuration', args.configuration,
+        '-derivedDataPath', str(derived),
+        'CODE_SIGNING_ALLOWED=NO',
+        'ARCHS=arm64',
+        'ONLY_ACTIVE_ARCH=YES',
+        *([f'MARKETING_VERSION={marketing_core}'] if marketing_core else []),
+        *([f'CURRENT_PROJECT_VERSION={build_number}'] if build_number else []),
+        'build',
+    ]
+    print(f'Building Virtual Aero Glass ({args.configuration}, {xcode_ver_line}, macOS SDK {sdk_ver})…', flush=True)
+    with log_path.open('w') as log_file:
+        proc = subprocess.run(xcode_cmd, stdout=log_file, stderr=subprocess.STDOUT)
+    if proc.returncode != 0:
+        print(f'Xcode build failed. See {log_path}', file=sys.stderr)
+        try:
+            tail = log_path.read_text(encoding='utf-8', errors='replace').splitlines()[-80:]
+            if tail:
+                print('--- xcodebuild log tail ---', file=sys.stderr)
+                print('\n'.join(tail), file=sys.stderr)
+        except OSError:
+            pass
+        return proc.returncode
+
+    built_app = derived / 'Build/Products' / args.configuration / 'Virtual Aero Glass.app'
+    if not built_app.is_dir():
+        sys.exit(f'Expected built app missing at {built_app}')
+
+    info_plist = built_app / 'Contents/Info.plist'
+    if release_version:
+        subprocess.run(['/usr/libexec/PlistBuddy', '-c', 'Delete :VIMReleaseVersion', str(info_plist)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['/usr/libexec/PlistBuddy', '-c', f'Add :VIMReleaseVersion string {release_version}', str(info_plist)],
+                       check=True)
+    if args.update_public_key_spki.strip():
+        subprocess.run(['/usr/libexec/PlistBuddy', '-c', 'Delete :VIMUpdatePublicKeySPKI', str(info_plist)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['/usr/libexec/PlistBuddy', '-c', f'Add :VIMUpdatePublicKeySPKI string {args.update_public_key_spki.strip()}', str(info_plist)],
+                       check=True)
+
+    if args.ui_only:
+        target = args.output.resolve() if args.output else built_app
+        if target != built_app:
+            if target.exists():
+                shutil.rmtree(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(['/usr/bin/ditto', str(built_app), str(target)], check=True)
+        sign_cmd = ['codesign', '--force', '--sign', args.signing_identity or '-']
+        if (args.signing_identity or '-') == '-':
+            sign_cmd.append('--timestamp=none')
+        subprocess.run(sign_cmd + [str(target)], check=True)
+        print(f'UI-only build ready: {target}')
+        return 0
+
+    if package_release:
+        release_dir = args.output.resolve() if args.output else (
+            source / 'Build/Products' / ('Release-' + datetime.now().strftime('%Y%m%d-%H%M%S'))
+        )
+        if release_dir.suffix == '.app':
+            parser.error('With --package-release/--fresh-release, --output must be a directory, not an .app path')
+        release_dir.mkdir(parents=True, exist_ok=True)
+        out_app = release_dir / 'Virtual Aero Glass.app'
+    else:
+        out_app = args.output.resolve() if args.output else (source / 'Build/Products/Virtual Aero Glass.app')
+
+    pkg_cmd = [
+        sys.executable, str(source / 'scripts/package-vag-runtime.py'),
+        '--app', str(built_app),
+        '--output', str(out_app),
+        '--qemu-build', str(args.qemu_build),
+        '--gpu-build', str(args.gpu_build),
+        '--signing-identity', args.signing_identity or '-',
+    ]
+    if args.build_manifest:
+        pkg_cmd += ['--build-manifest', str(args.build_manifest)]
+    if args.win7_drivers:
+        pkg_cmd += ['--win7-drivers', str(args.win7_drivers)]
+    if args.win7_agent:
+        pkg_cmd += ['--win7-agent', str(args.win7_agent)]
+    if args.win7_setup:
+        pkg_cmd += ['--win7-setup', str(args.win7_setup)]
+    if args.guest_tools_iso:
+        if not args.guest_tools_iso.resolve().is_file():
+            raise FileNotFoundError(f'Missing Guest Tools ISO: {args.guest_tools_iso}')
+        pkg_cmd += ['--guest-tools-iso', str(args.guest_tools_iso)]
+    if args.tools_version_json:
+        if not args.tools_version_json.resolve().is_file():
+            raise FileNotFoundError(f'Missing Guest Tools version JSON: {args.tools_version_json}')
+        pkg_cmd += ['--tools-version-json', str(args.tools_version_json)]
+    if args.without_guest_tools:
+        pkg_cmd.append('--without-guest-tools')
+    subprocess.run(pkg_cmd, check=True)
+
+    if package_release:
+        zip_path = release_dir / 'VirtualAeroGlass.zip'
+        with tempfile.TemporaryDirectory(prefix='vag-zip-') as tmp:
+            stage = Path(tmp) / 'Virtual Aero Glass'
+            stage.mkdir(mode=0o755)
+            subprocess.run(['/usr/bin/ditto', '--noextattr', '--noacl', str(out_app), str(stage / 'Virtual Aero Glass.app')], check=True)
+            subprocess.run(['/usr/bin/ditto', '-c', '-k', '--sequesterRsrc', str(stage), str(zip_path)], check=True)
+        subprocess.run(['/usr/bin/unzip', '-tq', str(zip_path)], check=True)
+        sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+        sums_lines = [f'{sha}  {zip_path.name}']
+
+        dmg_path = None
+        dmg_script = source / 'scripts/build-dmg.py'
+        if not args.skip_dmg and dmg_script.is_file():
+            dmg_path = release_dir / 'VirtualAeroGlass.dmg'
+            dmg_cmd = [
+                sys.executable, str(dmg_script),
+                '--app', str(out_app),
+                '--output', str(dmg_path),
+                '--volume-name', 'Virtual Aero Glass',
+                '--signing-identity', args.signing_identity or '-',
+            ]
+            subprocess.run(dmg_cmd, check=True)
+            dmg_sha = hashlib.sha256(dmg_path.read_bytes()).hexdigest()
+            sums_lines.append(f'{dmg_sha}  {dmg_path.name}')
+
+        manifest_path = release_dir / 'release-manifest.json'
+        manifest_cmd = [
+            sys.executable, str(source / 'scripts/write-release-manifest.py'),
+            '--app', str(out_app),
+            '--zip', str(zip_path),
+            '--output', str(manifest_path),
+        ]
+        if args.release_tag.strip():
+            manifest_cmd += ['--tag', args.release_tag.strip()]
+        tools_iso_for_manifest = args.guest_tools_iso
+        if tools_iso_for_manifest is None and not args.without_guest_tools:
+            bundled_iso = out_app / 'Contents/Resources/Runtime/VirtualAeroGlassTools.iso'
+            if bundled_iso.is_file():
+                tools_iso_for_manifest = bundled_iso
+        if tools_iso_for_manifest is not None:
+            manifest_cmd += ['--tools-iso', str(tools_iso_for_manifest)]
+        if args.tools_version_json is not None:
+            manifest_cmd += ['--tools-version-json', str(args.tools_version_json)]
+        if args.update_signing_key:
+            manifest_cmd += ['--ecdsa-key', str(args.update_signing_key)]
+        subprocess.run(manifest_cmd, check=True)
+        manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        sums_lines.append(f'{manifest_sha}  {manifest_path.name}')
+
+        (release_dir / 'SHA256SUMS').write_text('\n'.join(sums_lines) + '\n', encoding='utf-8')
+        print(f'Release package ready: {zip_path}\nSHA256: {sha}')
+        if dmg_path is not None:
+            print(f'Release DMG ready: {dmg_path}\nSHA256: {dmg_sha}')
+    else:
+        print(f'Packaged app ready: {out_app}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
