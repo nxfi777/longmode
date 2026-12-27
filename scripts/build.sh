@@ -105,6 +105,8 @@ if [[ ! -f $runtime/.state || $(<$runtime/.state) != $state ]]; then
     unzipped VirtualAeroGlass-2.3-alpha.5.zip original-26
     for n in libEGL libGLESv2; do replace "$out/original-26/Virtual Aero Glass.app/Contents/Resources/Runtime/lib/$n.dylib" $n; done
   fi
+  # Its programs only take libraries with the original's signature, and those above have none. The virtual TPM wouldn't start, and Windows 11 not without it.
+  for f in bin/qemu-img libexec/swtpm libexec/virgl_render_server; do codesign --force --sign - --identifier dev.longmode.${f:t} $runtime/$f 2> /dev/null; done
   python3 -I $root/scripts/check-runtime.py $runtime $macos
   print -r -- $state > $runtime/.state
 fi

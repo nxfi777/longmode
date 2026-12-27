@@ -43,7 +43,7 @@ The graphics libraries and the tools for Windows can be built from source as wel
 
 **A download is gone.** If you have the file from somewhere else, put it into `build/downloads/` as `VirtualAeroGlass-3.0.0-beta.1.zip` or `VirtualAeroGlass-2.3-alpha.5.zip`. The checksum decides whether it is the right one.
 
-**"... needs ..., which Longmode doesn't have"** or **"... doesn't load"**: Homebrew's glib or libusb has changed in a way we don't know yet. Please report it with the whole message.
+**"... needs ..., which Longmode doesn't have"**, **"... doesn't load"** or **"... doesn't start"**: Homebrew's glib or libusb has changed in a way we don't know yet. Please report it with the whole message.
 
 **"... has shaders for macOS 27"**: the graphics layer is too new for your macOS. Windows would start with a frozen picture, so the script stops here.
 
