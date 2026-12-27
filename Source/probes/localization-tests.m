@@ -26,9 +26,9 @@ int main(int argc, const char *argv[]) {
         Check([VIMLocalized(@"settings.cpu.backend.hybrid", @"Hybrid Hypervisor") isEqual:chinese?@"融合式硬件加速虚拟化":@"Hybrid Hypervisor"], @"Wrong Hybrid Hypervisor terminology");
         Check([VIMLocalized(@"settings.cpu.backend.tcg", @"TCG Emulation") isEqual:chinese?@"软件TCG模拟器":@"TCG Emulation"], @"Wrong TCG terminology");
         Check([VIMLocalized(@"settings.opengl.passthrough", @"Passthrough OpenGL") isEqual:chinese?@"透传OpenGL":@"Passthrough OpenGL"], @"Wrong Passthrough OpenGL terminology");
-        Check([VIMLocalized(@"app.name", @"Virtual Aero Glass") isEqual:chinese?@"虚拟机":@"Virtual Aero Glass"], @"Wrong localized application name");
+        Check([VIMLocalized(@"app.name", @"Longmode") isEqual:chinese?@"虚拟机":@"Longmode"], @"Wrong localized application name");
         for(NSString *key in @[@"CFBundleName",@"CFBundleDisplayName"])
-            Check([[NSBundle.mainBundle objectForInfoDictionaryKey:key] isEqual:@"Virtual Aero Glass"], @"Finder/application bundle name was not localized");
+            Check([[NSBundle.mainBundle objectForInfoDictionaryKey:key] isEqual:@"Longmode"], @"Finder/application bundle name was not localized");
         Check([VIMLocalized(@"snapshots.take-snapshot", @"Take Snapshot…") isEqual:chinese?@"拍摄快照…":@"Take Snapshot…"], @"Snapshots UI was not localized");
         Check([VIMLocalized(@"session.performance-monitor", @"Performance Monitor") isEqual:chinese?@"性能监视器":@"Performance Monitor"], @"Performance Monitor UI was not localized");
         Check([VIMLocalized(@"settings.directx-backend.title", @"DirectX Backend:") isEqual:chinese?@"DirectX后端：":@"DirectX Backend:"], @"DirectX Backend UI was not localized");
