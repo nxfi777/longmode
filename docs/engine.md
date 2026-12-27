@@ -64,7 +64,7 @@ A debugger wants to see x64, never Arm. For every block the engine keeps a list 
 
 **Single steps** translate one instruction at a time.
 
-This holds for 64-bit programs. Hardware breakpoints on kernel addresses, breakpoints on ports and single steps in the kernel still go to QEMU's emulator, which is slow. `int3` doesn't need any of this and works everywhere.
+This holds for 64-bit programs. Hardware breakpoints on kernel addresses, breakpoints on ports and single steps in the kernel still go to QEMU's emulator. They stop at the right place, and [a driver of ours checks that](../Source/HybridHypervisor/Tests/windows-driver), but it is slow. `int3` doesn't need any of this and works everywhere.
 
 ## What Longmode changed
 

@@ -39,6 +39,20 @@ Every stop wakes the debugger and then the program again, so these times move wi
 
 Do they stop where they should? In x64dbg and in WinDbg's engine, driven by their own command files, 50 of 50 breakpoints and 50 of 50 watchpoints were right, and so were the hardware breakpoints and the steps. A test program of our own checks 29 more cases, for example two watchpoints hit at once, and passes them all.
 
+### In the kernel
+
+Here QEMU's emulator does the work, in Longmode as in the original, and that is much slower. We measured it with [a driver of our own](../Source/HybridHypervisor/Tests/windows-driver), which handles its stops itself. No debugger has to wake up, so don't compare these times with the ones above.
+
+| | Longmode |
+|---|---|
+| One single step | 0.2 ms |
+| Hitting a hardware breakpoint | 10 µs |
+| Hitting a watchpoint (write) | 41 to 45 µs |
+| Speed of other kernel code while a hardware breakpoint is set | less than 1% |
+| Speed of other kernel code while a watchpoint is set | 38% |
+
+All 25 checks of that driver were right, each time we ran them.
+
 ## Programs that only compute
 
 Here the original was good already, and there was little to gain.

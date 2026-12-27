@@ -25,7 +25,8 @@ We tested this with Windows 11 Pro 26H2 for x64, on an M4 Pro with macOS 26:
 
 - Windows itself, from power-on to the Start menu in 12.6 seconds
 - x64dbg and WinDbg on 64-bit programs, with breakpoints, watchpoints and single steps
-- Windows' own x64 drivers, and drivers with a test signature
+- WinDbg on the running Windows kernel ("Attach to kernel", "Local")
+- Windows' own x64 drivers, and drivers with a test signature. [One of ours](Source/HybridHypervisor/Tests/windows-driver) tests the kernel from the inside.
 - programs that compute: 7-Zip, Stockfish, CoreMark, Cinebench
 
 The rest comes from Virtual Aero Glass, and we haven't tested it: other versions of Windows, accelerated 3D graphics, networking, USB and shared folders.
@@ -33,11 +34,13 @@ The rest comes from Virtual Aero Glass, and we haven't tested it: other versions
 ## What doesn't
 
 - **Sleep.** Windows doesn't come back from it, so turn it off in Windows.
+- **WinDbg's window can lag behind.** The last lines stay invisible until it draws itself again. [One command in Windows cures it.](docs/known-issues.md#you-may-notice-these)
 - **Secure Boot.** The graphics driver isn't signed by Microsoft. Windows runs in test mode, with Secure Boot off.
-- **Fast breakpoints in the kernel.** Hardware breakpoints and single steps there still take a slow way round. Debugging the Windows kernel with WinDbg hasn't been tested yet.
+- **Fast breakpoints in the kernel.** They stop where they should. But while a hardware breakpoint is set there, kernel code runs at less than 1% of its speed.
+- **Stopping the kernel from a second computer**, over the network or a serial port. Nobody has tried it yet.
 - **Safety.** Nobody has reviewed the engine for security. Don't run malware in it.
 
-[All 17 known faults](docs/known-issues.md), with what each can do to you.
+[All 18 known faults](docs/known-issues.md), with what each can do to you.
 
 ## Speed
 
