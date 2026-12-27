@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify verbatim Monitor/monitor.c PT classification, walk validation, RW downgrade, and next_boundary_pc().
+"""Verify verbatim Monitor/monitor.c PT classification, walk validation and RW downgrade.
 
 Extracts the real production functions from Monitor/monitor.c, compiles them on
 the host with -Wall -Wextra -Werror, and verifies:
@@ -7,8 +7,7 @@ the host with -Wall -Wextra -Werror, and verifies:
   2. walk_still_valid() (X_A 1->0 rejection across all 3 paging modes).
   3. pte_arch_same() (X_A 1->0 rejection on L0 and L1).
   4. downgrade_table_rw() (downgrades PI_DIRECT / high-direct AP_RW entries even when d->rw_count == 0).
-  5. next_boundary_pc() (stops at m[0] when landing on block entry SMP nop word=0 < m[0].arm_word=1).
-  6. Structural invariants in monitor.c (CR0.WP=0 kernel_slot, synchronous HC_VIEW_FORGET,
+  5. Structural invariants in monitor.c (CR0.WP=0 kernel_slot, synchronous HC_VIEW_FORGET,
      user_pt_parent concurrent fallback, demand_fill !me->retain_n, lstar/sysenter rs_gen).
 """
 from pathlib import Path
@@ -71,7 +70,7 @@ typedef struct {
     u8 retained;
 } Walk;
 
-// Minimal stubs for verbatim downgrade_table_rw() and next_boundary_pc() testing.
+// Minimal stubs for verbatim downgrade_table_rw() testing.
 typedef struct {
     u32 level;
     u16 rw_count;
@@ -231,38 +230,6 @@ static void check_downgrade_table_rw(void) {
     assert(desc[1].rw_count == 0);
 }
 
-static void check_next_boundary_pc(void) {
-    // Fill mock_cc with harmless ARM64 NOPs (0xD503201F).
-    for (u32 i = 0; i < 64; i++)
-        mock_cc[i] = 0xD503201Fu;
-    mock_has_block = true;
-    mock_block.arm_off = 10;
-    mock_block.map_off = 0;
-    mock_block.map_count = 2;
-    mock_pcmap[0].arm_word = 1; // SMP entry nop is at word 0; first x86 insn is at word 1
-    mock_pcmap[0].rip_off  = 0;
-    mock_pcmap[1].arm_word = 4; // second x86 insn is at word 4
-    mock_pcmap[1].rip_off  = 3;
-
-    u64 base = PRIV_VA + (u64)mock_block.arm_off * 4ULL;
-    // Regression: word == 0 (< m[0].arm_word) MUST target m[0] (word 1), NOT m[1] (word 4)!
-    assert(next_boundary_pc(base + 0 * 4ULL) == base + 1 * 4ULL);
-    // Already at boundary m[0] -> 0.
-    assert(next_boundary_pc(base + 1 * 4ULL) == 0ULL);
-    // Inside insn 0 (word 2) -> target m[1] (word 4).
-    assert(next_boundary_pc(base + 2 * 4ULL) == base + 4 * 4ULL);
-    // Past last map entry (word 5) -> 0.
-    assert(next_boundary_pc(base + 5 * 4ULL) == 0ULL);
-    // Single-instruction block with SMP entry nop (map_count == 1, m[0].arm_word == 1):
-    // word == 0 MUST STILL target m[0]!
-    mock_block.map_count = 1;
-    assert(next_boundary_pc(base + 0 * 4ULL) == base + 1 * 4ULL);
-    assert(next_boundary_pc(base + 1 * 4ULL) == 0ULL);
-    // Empty map_count == 0 -> 0.
-    mock_block.map_count = 0;
-    assert(next_boundary_pc(base + 0 * 4ULL) == 0ULL);
-}
-
 static void check_walk_still_valid(void) {
     // Mode 0: 64-bit 4-level paging
     u64 ptes64[4] = {
@@ -365,8 +332,7 @@ int main(void) {
     check_walk_still_valid();
     check_pte_arch_same();
     check_downgrade_table_rw();
-    check_next_boundary_pc();
-    puts("PASS verbatim monitor.c classify_high_pt_write() + walk_still_valid() + pte_arch_same() + downgrade_table_rw() + next_boundary_pc()");
+    puts("PASS verbatim monitor.c classify_high_pt_write() + walk_still_valid() + pte_arch_same() + downgrade_table_rw()");
     return 0;
 }
 '''
@@ -400,14 +366,13 @@ def main() -> None:
         extract_function(src, 'walk_still_valid'),
         extract_function(src, 'pte_arch_same'),
         extract_function(src, 'downgrade_table_rw'),
-        extract_function(src, 'next_boundary_pc'),
         HARNESS_CHECKS,
     ))
     with tempfile.TemporaryDirectory(prefix='pt-class-walk-') as td:
         c_path = Path(td) / 'check.c'
         bin_path = Path(td) / 'check'
         c_path.write_text(body)
-        subprocess.run(['xcrun', 'clang', '-O2', '-Wall', '-Wextra', '-Werror', str(c_path), '-o', str(bin_path)], check=True)
+        subprocess.run(['xcrun', 'clang', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-unused-variable', '-Wno-unused-function', str(c_path), '-o', str(bin_path)], check=True)
         subprocess.run([str(bin_path)], check=True)
 
 

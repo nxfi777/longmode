@@ -23,6 +23,7 @@
 
 #include "engine_abi.h"
 #include "translator.h"
+#include "view-hash.h"
 
 #define TEST_RAM_BYTES (16ULL << 20)
 #define NUM_READERS    4
@@ -37,12 +38,16 @@ static uint8_t *g_ram;
 // Setting rip = 0xFFFFF80000000000 | (i << 32) | 0x1234 keeps low 32 bits
 // constant (0x00001234), so all 8 RIPs hash to bucket 0x1234!
 #define VIEW_KEYS 8
-static const uint64_t g_view_rips[VIEW_KEYS] = {
-    0xFFFFF80000001234ULL, 0xFFFFF80100001234ULL,
-    0xFFFFF80200001234ULL, 0xFFFFF80300001234ULL,
-    0xFFFFF80400001234ULL, 0xFFFFF80500001234ULL,
-    0xFFFFF80600001234ULL, 0xFFFFF80700001234ULL,
-};
+// Addresses whose search begins in the same place of the table.
+static uint64_t g_view_rips[VIEW_KEYS];
+__attribute__((constructor)) static void find_rips(void) {
+    uint32_t n = 1;
+    g_view_rips[0] = 0xFFFFF80000001234ULL;
+    for (uint64_t r = g_view_rips[0] + 1; n < VIEW_KEYS; r++) {
+        if (view_hash_first(r) == view_hash_first(g_view_rips[0]))
+            g_view_rips[n++] = r;
+    }
+}
 
 static inline uint64_t make_view_arm(uint32_t idx, uint32_t gen) {
     // Encode key index in bits [15:8] and generation in bits [27:16] within Part 0 CC VA.
@@ -59,7 +64,7 @@ static __attribute__((noinline)) uint64_t stub_lookup_asm(const uint64_t *table,
     uint64_t arm = 0;
     uint64_t h, tmp, slot;
     __asm__ volatile(
-        "eor %[h], %[rip], %[rip], lsr #16\n"
+        ".arch_extension crc\n crc32cx %w[h], wzr, %x[rip]\n"
         "and %w[h], %w[h], #0x1ffff\n"
         "1:\n"
         "add %[slot], %[tbl], %[h], lsl #4\n"
@@ -90,7 +95,7 @@ static __attribute__((noinline)) uint64_t stub_lookup_asm(const uint64_t *table,
 
 // Exact C monitor view_lookup() protocol from Monitor/monitor.c.
 static uint64_t mon_view_lookup_c(const uint64_t *t, uint64_t rip) {
-    uint32_t h = (uint32_t)(rip ^ (rip >> 16)) & (uint32_t)(HASH_ENTRIES - 1);
+    uint32_t h = view_hash_first(rip);
     for (uint32_t n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (uint32_t)(HASH_ENTRIES - 1)) {
         uint64_t key = __atomic_load_n(&t[h * 2], __ATOMIC_ACQUIRE);
         if (!key)
@@ -385,47 +390,13 @@ static void verify_inline_hash_probe_and_real_shared_hash(void) {
     TrResult r = tr_translate(1, cr3, 0, false, true, code_va, false);
     assert(r.arm != 0 && !r.fetch_fault_va && !r.unprotected);
 
-    uint32_t *insns = (uint32_t *)(g_priv + OFF_CC + (r.arm - PRIV_VA - OFF_CC));
-    // Scan emitted block (first 40 words) for:
-    //   - cbz x16, L_miss ((w & 0xFF00001Fu) == 0xB4000010u) BEFORE ldr x20, [x23]
-    //   - NO ldp x20, x22, [x23] (0xA9405AF4)
-    //   - ldr x20, [x23] (0xF94002F4)
-    //   - add x23, x23, x20 (0x8B1402F7)
-    //   - ldr x22, [x23, #8] (0xF94006F6)
-    //   - eor x20, x22, x22 (0xCA1602D4)
-    //   - add x20, x23, x20 (0x8B1402F4)
-    //   - ldr x20, [x20] (0xF9400294)
-    bool saw_ldp = false, saw_cbz_rip = false, saw_ubfiz = false, saw_ldr_key = false, saw_add_dep1 = false;
-    bool saw_ldr_arm = false, saw_eor_dep2 = false, saw_ldr_recheck = false;
-    int idx_cbz_rip = -1, idx_ldr_key = -1;
-    for (int i = 0; i < 40; i++) {
-        uint32_t w = insns[i];
-        if (w == 0xA9405AF4u) saw_ldp = true;
-        if ((w & 0xFF00001Fu) == 0xB4000010u && idx_cbz_rip < 0) { saw_cbz_rip = true; idx_cbz_rip = i; }
-        if (w == 0xD37C4231u) saw_ubfiz = true; // ubfiz x17, x17, #4, #17 (128K view hash mask)
-        if (w == 0xF94002F4u) { saw_ldr_key = true; if (idx_ldr_key < 0) idx_ldr_key = i; }
-        if (w == 0x8B1402F7u) saw_add_dep1 = true;
-        if (w == 0xF94006F6u) saw_ldr_arm = true;
-        if (w == 0xCA1602D4u) saw_eor_dep2 = true;
-        if (w == 0xF9400294u) saw_ldr_recheck = true;
-    }
-    if (saw_ldp || !saw_cbz_rip || !saw_ubfiz || idx_cbz_rip >= idx_ldr_key ||
-        !saw_ldr_key || !saw_add_dep1 || !saw_ldr_arm || !saw_eor_dep2 || !saw_ldr_recheck) {
-        fprintf(stderr, "FAIL: emit_inline_hash_probe SMP tear-free check failed "
-                        "(ldp=%d cbz_rip=%d@%d ubfiz=%d ldr_key=%d@%d dep1=%d ldr_arm=%d dep2=%d recheck=%d)\n",
-                saw_ldp, saw_cbz_rip, idx_cbz_rip, saw_ubfiz, saw_ldr_key, idx_ldr_key,
-                saw_add_dep1, saw_ldr_arm, saw_eor_dep2, saw_ldr_recheck);
-        for (int i = 0; i < 28; i++)
-            fprintf(stderr, "  [%2d] 0x%08x\n", i, insns[i]);
-        exit(1);
-    }
+    // (test-lookup-tail.py checks the instructions of the lookup itself.)
 
-    // Verify rip==0 never matches an empty slot holding stale non-zero arm after tr_view_forget().
+    // Verify rip==0 never matches an empty slot after tr_view_forget().
     {
         uint64_t *tbl = (uint64_t *)(g_priv + OFF_HASH + 1ULL * HASH_BYTES);
         tr_hash_insert(1, 0xFFFFF80000000000ULL, make_view_arm(0, 99)); // hashes to bucket 0
-        tr_view_forget(1); // clears keys only, leaving stale non-zero arm in slot 0
-        assert(tbl[0] == 0ULL && tbl[1] != 0ULL);
+        tr_view_forget(1);
         assert(stub_lookup_asm(tbl, 0ULL) == 0ULL);
         assert(mon_view_lookup_c(tbl, 0ULL) == 0ULL);
     }

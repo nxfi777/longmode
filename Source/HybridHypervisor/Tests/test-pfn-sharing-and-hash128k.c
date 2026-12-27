@@ -12,6 +12,7 @@
 
 #include "engine_abi.h"
 #include "translator.h"
+#include "view-hash.h"
 
 #define TEST_RAM_BYTES (32ULL << 20)
 
@@ -64,7 +65,7 @@ static void map_64_page(uint64_t cr3, uint64_t va, uint64_t gpa) {
 
 static uint64_t probe_view_hash(int view, uint64_t rip) {
     const uint64_t *t = (const uint64_t *)(g_priv + OFF_HASH + (uint64_t)view * HASH_BYTES);
-    uint32_t h = (uint32_t)(rip ^ (rip >> 16)) & (uint32_t)(HASH_ENTRIES - 1);
+    uint32_t h = view_hash_first(rip);
     for (uint32_t n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (uint32_t)(HASH_ENTRIES - 1)) {
         uint64_t k = t[h * 2];
         if (!k)
@@ -251,10 +252,11 @@ int main(void) {
 
         uint64_t *v6 = (uint64_t *)(g_priv + OFF_HASH + 6ULL * HASH_BYTES);
         uint64_t rip6 = 0xFFFFF80000000000ULL; // hashes to bucket 0
+        v6 += 2 * view_hash_first(rip6);
         tr_hash_insert(6, rip6, PRIV_VA + OFF_CC + 0x40ULL);
         assert(v6[0] == rip6 && v6[1] == PRIV_VA + OFF_CC + 0x40ULL);
         tr_view_forget(6);
-        assert(v6[0] == 0ULL && v6[1] == PRIV_VA + OFF_CC + 0x40ULL); // keys cleared only
+        assert(v6[0] == 0ULL && v6[1] == 0ULL); // both halves cleared
         tr_hash_insert(6, rip6, PRIV_VA + OFF_CC + 0x80ULL);
         assert(v6[0] == rip6 && v6[1] == PRIV_VA + OFF_CC + 0x80ULL);
         tr_view_drop(6);

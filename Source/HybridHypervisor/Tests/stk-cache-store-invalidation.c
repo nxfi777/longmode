@@ -111,7 +111,7 @@ static void run_case(const Case *tc) {
 
     int map_idx = -1;
     for (uint32_t i = 0; i < b->map_count; i++) {
-        if (maps[b->map_off + i].rip_off == tc->reload_rip_off) {
+        if ((maps[b->map_off + i].rip_off & 0x3FFF) == tc->reload_rip_off) {
             map_idx = (int)i;
             break;
         }
