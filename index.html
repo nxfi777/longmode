@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Longmode: x64 Windows on an Apple silicon Mac, down to the kernel</title>
+<meta name="description" content="Longmode runs the Intel and AMD edition of Windows 11 on a Mac with Apple silicon, for people who debug x64 programs and drivers. Open source.">
+<meta name="theme-color" content="#2a2028">
+<meta property="og:title" content="Longmode">
+<meta property="og:description" content="x64 Windows on an Apple silicon Mac, down to the kernel. Open source.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="img/share.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/archivo-wide.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="wrap top">
+  <a href="#top"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 48 1376.61 160" role="img" aria-label="Longmode"><path fill="#f5f1e9" fill-rule="evenodd" d="M8 198V57.8H43.31V168.2H132.69V198ZM204.02 88H316.47A56.22 56.22 0 0 1 316.47 200.45H204.02A56.22 56.22 0 0 1 204.02 88ZM208.48 115.38H312.01A28.84 28.84 0 0 1 312.01 173.07H208.48A28.84 28.84 0 0 1 208.48 115.38ZM396.37 198V90.45H422.08L424.33 108.61H426.16Q432.08 100.86 439.53 96.37Q446.98 91.88 455.45 89.94Q463.92 88 472.08 88Q487.39 88 497.69 92.8Q508 97.59 513.1 107.39Q518.2 117.18 518.2 132.08V198H486.37V137.18Q486.37 130.86 484.53 126.27Q482.69 121.67 479.43 118.82Q476.16 115.96 471.37 114.63Q466.57 113.31 460.65 113.31Q452.08 113.31 444.73 116.88Q437.39 120.45 432.8 126.67Q428.2 132.9 428.2 141.27V198ZM567.8 239.02Q559.02 239.02 551.37 236.37Q543.71 233.71 539.02 228Q534.33 222.29 534.33 212.9Q534.33 204.94 540.04 198.82Q545.76 192.69 554.73 189.63Q548.2 186.37 545.24 181.06Q542.29 175.76 542.29 169.63Q542.29 161.06 548.1 154.84Q553.92 148.61 563.92 147.18Q555.76 142.9 550.76 136.27Q545.76 129.63 545.76 122.08Q545.76 109.43 553.1 101.88Q560.45 94.33 574.33 91.16Q588.2 88 607.8 88Q614.94 88 621.47 88.61Q628 89.22 633.92 90.45Q643.92 85.96 648.92 80.76Q653.92 75.55 654.73 71.27H684.33Q684.12 79.02 680.86 84.53Q677.59 90.04 671.47 93.71Q665.35 97.39 656.78 99.22Q662.9 103.31 666.27 109.12Q669.63 114.94 669.63 122.29Q669.63 133.92 663.2 141.47Q656.78 149.02 644.63 152.59Q632.49 156.16 615.14 156.16H587.39Q581.27 156.16 578 158.2Q574.73 160.24 574.73 163.92Q574.73 167.59 577.9 169.84Q581.06 172.08 588.2 172.08H650.24Q666.37 172.08 674.73 181.16Q683.1 190.24 683.1 204.33Q683.1 214.73 677.59 222.49Q672.08 230.24 663 234.63Q653.92 239.02 642.9 239.02ZM578.2 218.61H639.22Q642.49 218.61 645.14 217.29Q647.8 215.96 649.43 213.31Q651.06 210.65 651.06 207.39Q651.06 202.29 647.49 199.43Q643.92 196.57 639.22 196.57H579.02Q573.71 196.57 570.14 199.33Q566.57 202.08 566.57 207.18Q566.57 212.29 569.94 215.45Q573.31 218.61 578.2 218.61ZM607.8 136.16Q621.67 136.16 629.63 133.1Q637.59 130.04 637.59 122.08Q637.59 114.12 629.63 111.06Q621.67 108 607.8 108Q593.92 108 585.96 111.06Q578 114.12 578 122.08Q578 127.8 581.57 130.86Q585.14 133.92 591.88 135.04Q598.61 136.16 607.8 136.16ZM697.59 198V90.45H723.31L725.55 108.61H727.39Q733.1 100.86 740.35 96.37Q747.59 91.88 755.86 89.94Q764.12 88 772.08 88Q787.18 88 797.29 93Q807.39 98 811.88 108.61H813.92Q819.63 100.86 826.98 96.37Q834.33 91.88 842.59 89.94Q850.86 88 859.02 88Q873.51 88 883.41 92.8Q893.31 97.59 898.2 107.39Q903.1 117.18 903.1 132.08V198H871.27V137.18Q871.27 130.86 869.53 126.27Q867.8 121.67 864.63 118.82Q861.47 115.96 857.08 114.63Q852.69 113.31 847.18 113.31Q839.02 113.31 831.98 116.88Q824.94 120.45 820.55 126.67Q816.16 132.9 816.16 141.27V198H784.33V137.18Q784.33 130.86 782.69 126.27Q781.06 121.67 777.9 118.82Q774.73 115.96 770.35 114.63Q765.96 113.31 760.24 113.31Q752.08 113.31 745.04 116.88Q738 120.45 733.71 126.67Q729.43 132.9 729.43 141.27V198ZM994.12 200.45Q973.1 200.45 957.9 194.12Q942.69 187.8 934.43 175.24Q926.16 162.69 926.16 144.12Q926.16 125.35 934.43 112.9Q942.69 100.45 957.9 94.22Q973.1 88 994.12 88Q1015.14 88 1030.35 94.22Q1045.55 100.45 1053.82 112.9Q1062.08 125.35 1062.08 144.12Q1062.08 162.69 1053.82 175.24Q1045.55 187.8 1030.35 194.12Q1015.14 200.45 994.12 200.45ZM994.12 177.18Q1005.14 177.18 1013 173.41Q1020.86 169.63 1024.94 162.69Q1029.02 155.76 1029.02 146.16V142.08Q1029.02 132.29 1024.94 125.45Q1020.86 118.61 1013 114.94Q1005.14 111.27 994.12 111.27Q982.9 111.27 975.14 114.94Q967.39 118.61 963.31 125.45Q959.22 132.29 959.22 142.08V146.16Q959.22 155.76 963.31 162.69Q967.39 169.63 975.14 173.41Q982.9 177.18 994.12 177.18ZM1136.98 200.45Q1120.24 200.45 1107.8 194.33Q1095.35 188.2 1088.31 175.65Q1081.27 163.1 1081.27 144.33Q1081.27 125.14 1088.2 112.69Q1095.14 100.24 1107.39 94.12Q1119.63 88 1135.55 88Q1143.51 88 1151.06 89.73Q1158.61 91.47 1165.04 94.94Q1171.47 98.41 1175.96 103.71H1177.39V50.24H1209.43V198H1183.51L1180.86 181.06H1179.22Q1171.47 191.67 1160.55 196.06Q1149.63 200.45 1136.98 200.45ZM1145.55 174.94Q1155.76 174.94 1162.9 171.37Q1170.04 167.8 1173.82 161.06Q1177.59 154.33 1177.59 145.14V143.51Q1177.59 136.37 1175.45 130.86Q1173.31 125.35 1169.12 121.47Q1164.94 117.59 1158.92 115.45Q1152.9 113.31 1145.35 113.31Q1135.35 113.31 1128.31 116.88Q1121.27 120.45 1117.59 126.98Q1113.92 133.51 1113.92 142.69V145.76Q1113.92 154.94 1117.69 161.47Q1121.47 168 1128.51 171.47Q1135.55 174.94 1145.55 174.94ZM1302.29 200.45Q1280.86 200.45 1265.35 194.43Q1249.84 188.41 1241.37 175.96Q1232.9 163.51 1232.9 144.33Q1232.9 125.55 1241.16 113Q1249.43 100.45 1264.84 94.22Q1280.24 88 1301.06 88Q1322.9 88 1338 94.12Q1353.1 100.24 1360.86 112.29Q1368.61 124.33 1368.61 142.08V151.47H1266.37Q1266.98 160.86 1271.47 166.67Q1275.96 172.49 1284.02 175.14Q1292.08 177.8 1302.9 177.8Q1307.8 177.8 1313.2 176.67Q1318.61 175.55 1323.41 173.51Q1328.2 171.47 1331.47 168.31Q1334.73 165.14 1335.14 160.65H1367.8Q1367.8 169.22 1363.31 176.57Q1358.82 183.92 1350.24 189.22Q1341.67 194.53 1329.53 197.49Q1317.39 200.45 1302.29 200.45ZM1266.57 132.08H1334.53Q1334.53 126.78 1332.08 122.8Q1329.63 118.82 1325.04 116.06Q1320.45 113.31 1314.53 111.98Q1308.61 110.65 1301.67 110.65Q1291.67 110.65 1284.02 113.2Q1276.37 115.76 1271.98 120.55Q1267.59 125.35 1266.57 132.08Z"/><path fill="#e0b252" d="M299.09 144.22a17.38 17.38 0 1 0 34.77 0a17.38 17.38 0 1 0 -34.77 0Z"/></svg></a>
+  <nav aria-label="Page"><a href="#speed">Speed</a><a href="#limits">Limits</a><a href="#build">Build</a><a href="https://github.com/nxfi777/longmode">GitHub</a></nav>
+</header>
+<main id="top">
+
+<section class="wrap hero">
+  <h1>x64 Windows, <br>down to <br class="phone">the kernel.</h1>
+  <p class="lead">Longmode runs the Intel and AMD edition of Windows 11 on a Mac with Apple silicon. The kernel, the drivers and the programs are all x64, so WinDbg and x64dbg have a whole x64 system in front of them.</p>
+  <p class="act"><a class="button" href="https://github.com/nxfi777/longmode">Get the source</a> <span class="muted">You build it yourself. There is no ready-made download.</span></p>
+  <figure class="efer">
+    <div class="bits" role="img" aria-label="The 64 bits of the register EFER as switches. Four are on: bit 11, bit 10, bit 8 and bit 0."><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span><i></i><i></i><i></i><i></i><i class="set" style="--at:1.5s"></i><i class="set" style="--at:1.05s"></i><i></i><i class="set" style="--at:.5s"></i></span><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i class="set" style="--at:1.7s"></i></span></div>
+    <ol class="names">
+      <li style="--i:20;--b:2;--step:1;--pi:4;--pb:0;--pstep:4;--at:1.5s"><code><span>11</span> NXE</code>no-execute enabled</li>
+      <li class=here style="--i:21;--b:2;--step:2;--pi:5;--pb:0;--pstep:3;--at:1.05s"><code><span>10</span> LMA</code>long mode active</li>
+      <li style="--i:23;--b:2;--step:3;--pi:7;--pb:0;--pstep:2;--at:.5s"><code><span>8</span> LME</code>long mode enabled</li>
+      <li style="--i:31;--b:3;--step:4;--pi:15;--pb:1;--pstep:1;--at:1.7s"><code><span>0</span> SCE</code>SYSCALL enabled</li>
+    </ol>
+    <figcaption><span>The register EFER, read from a running Windows 11 in Longmode</span> <code>0x0000000000000D01</code></figcaption>
+  </figure>
+</section>
+
+<section class="wrap story">
+  <div>
+    <h2>The switch your Mac doesn’t have</h2>
+    <p>Every x64 processor starts as if it were an Intel 8086 from 1978. To get out of there, the system sets bit 8 of a register called EFER and turns on paging. The processor answers by setting bit 10. AMD named that state long mode, and only there does 64-bit code run.</p>
+    <p>Apple’s chips have no such switch. Longmode gives them one. It turns x64 code into Arm code as it runs and keeps the rest of the processor in step with it: page tables, interrupts, flags, debug registers.</p>
+  </div>
+  <figure>
+    <img src="img/windbg.webp" width="1600" height="1249" alt="WinDbg on Windows 11 with the registers rax to r15 of an x64 test program in its command window" loading="lazy" decoding="async">
+    <figcaption>WinDbg in Longmode with the registers of an x64 program.</figcaption>
+  </figure>
+</section>
+
+<section class="wrap" style="border-top:1px solid var(--line)">
+  <h2>Why not Windows on Arm?</h2>
+  <p>For using x64 programs, take it. Microsoft supports it, and it has an emulator for them. Longmode is for the work where almost x64 isn’t enough.</p>
+  <table class="compare">
+    <colgroup><col style="width:16%"><col style="width:43%"><col></colgroup>
+    <thead><tr><td></td><th scope="col">Windows 11 on Arm</th><th scope="col" class="ours">Longmode</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">x64 drivers</th><td data-in="Windows 11 on Arm"><p>Don’t load. “Any kernel mode components must be compiled as Arm64.”</p><p><a href="https://learn.microsoft.com/en-us/windows/arm/apps-on-arm-x86-emulation">Microsoft’s documentation</a></p></td><td data-in="Longmode"><p>Load. Windows runs in test mode, so drivers with a test signature do too.</p></td></tr>
+      <tr><th scope="row">x64dbg</th><td data-in="Windows 11 on Arm"><p>Starts with a warning: “This system is not supported by x64dbg and will cause unexpected behavior.”</p><p><a href="https://github.com/x64dbg/x64dbg/blob/e77968e1d34efdda59ca50260a4d1dcfdfbca5fa/src/gui/Src/Gui/MainWindow.cpp#L1067">x64dbg’s source</a></p></td><td data-in="Longmode"><p>Works. In our test it stopped at 50 of 50 breakpoints and 50 of 50 watchpoints, and so did WinDbg’s engine.</p></td></tr>
+      <tr><th scope="row">Windows itself</th><td data-in="Windows 11 on Arm"><p>The Arm64 build.</p></td><td data-in="Longmode"><p>The x64 build, the one most of your users have.</p></td></tr>
+      <tr><th scope="row">Support</th><td data-in="Windows 11 on Arm"><p>Microsoft’s.</p></td><td data-in="Longmode"><p>None. This is a young open-source project.</p></td></tr>
+    </tbody>
+  </table>
+  <p>Parallels Desktop can start x64 Windows as well, as an early preview. <a href="https://kb.parallels.com/en/130217">Its documentation</a> lists one virtual processor, a start of 2 to 7 minutes, and no way to create a new Windows 11 machine (March 2026).</p>
+</section>
+
+<section class="board" id="speed">
+  <div class="wrap">
+    <h2>Windows starts in 12.6 seconds. A single step takes 35 µs.</h2>
+    <p>Longmode is built on Virtual Aero Glass, whose engine was fast at computing already. Starting Windows, opening tools and stepping through code were slow, so that’s what we worked on.</p>
+    <p class="key"><span><i style="--c:var(--was)"></i>time Virtual Aero Glass needs, in 64 parts</span> <span><i style="--c:var(--gold)"></i>what Longmode needs</span></p>
+    <table class="times">
+      <thead><tr><td></td><td class="cells"></td><th scope="col" class="num">before</th><th scope="col" class="num">Longmode</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Hitting a hardware breakpoint</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:6"></span></td><td class="num muted">450 µs</td><td class="num ours">40 µs</td></tr>
+        <tr><th scope="row">A single step</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:8"></span></td><td class="num muted">286 µs</td><td class="num ours">35 µs</td></tr>
+        <tr><th scope="row">From power-on to the Start menu</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:27"></span></td><td class="num muted">30.3 s</td><td class="num ours">12.6 s</td></tr>
+        <tr><th scope="row">Load on one core while Windows idles</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:32"></span></td><td class="num muted">6%</td><td class="num ours">3%</td></tr>
+        <tr><th scope="row">Opening WinDbg again</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:39"></span></td><td class="num muted">3.9 s</td><td class="num ours">2.4 s</td></tr>
+        <tr><th scope="row">Opening x64dbg again</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:43"></span></td><td class="num muted">1.0 s</td><td class="num ours">0.7 s</td></tr>
+        <tr><th scope="row">Computing time in seven benchmarks</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:64"></span></td><td class="num muted">100%</td><td class="num ours">100%</td></tr>
+      </tbody>
+    </table>
+    <p class="how">Medians on an M4 Pro with 24 GB and macOS 26, Windows 11 Pro 26H2 with eight virtual processors, both engines in turns. For breakpoints and steps, “before” is an early build of ours with the original’s breakpoint code, because the original could crash in that test. <a href="https://github.com/nxfi777/longmode/blob/main/docs/measurements.md">All results and how they were measured</a></p>
+    <p class="how">Next to Rosetta, Apple’s own translator, small programs need about as much work and large ones 3 to 13% more.</p>
+  </div>
+</section>
+
+<section class="wrap">
+  <h2>What becomes of your code</h2>
+  <p>The sixteen x64 registers live in sixteen Arm registers: <code>rax</code> is <code>x0</code>, <code>rcx</code> is <code>x1</code>, <code>rdx</code> is <code>x2</code>. The Mac’s chip is switched to x64’s stricter memory order, so a load can stay a plain load. This loop adds up an array:</p>
+  <table class="code">
+    <colgroup><col style="width:21%"><col style="width:29%"><col></colgroup>
+    <thead><tr><th scope="col">x64</th><th scope="col">Arm, as Longmode writes it</th><td></td></tr></thead>
+    <tbody>
+        <tr><td>add&nbsp;&nbsp; rax, [rcx]</td><td>ldr&nbsp;&nbsp; x16, [x1]<br>add&nbsp;&nbsp; x0, x0, x16</td><td>Arm can’t add from memory, so it loads first.</td></tr>
+        <tr><td>add&nbsp;&nbsp; rcx, 8</td><td>adds&nbsp;&nbsp;x1, x1, #8<br>cfinv</td><td>Sets the carry flag. Longmode keeps that flag the way Arm leaves it after a subtraction, so an add has to flip it.</td></tr>
+        <tr><td>dec&nbsp;&nbsp; rdx</td><td>sub&nbsp;&nbsp; x2, x2, #1</td><td><code>dec</code> leaves the carry flag alone, so the one from the add has to survive.</td></tr>
+        <tr><td>jne&nbsp;&nbsp; sum</td><td>cbnz&nbsp;&nbsp;x2, sum</td><td>Tests the counter itself. The flags of the last <code>dec</code> follow when the loop ends.</td></tr>
+    </tbody>
+  </table>
+  <p style="margin-top:2rem">When a debugger stops the program, Longmode works out which x64 instruction the Arm code had reached and hands over the registers as they stood there. <a href="https://github.com/nxfi777/longmode/blob/main/docs/engine.md">How the engine works</a></p>
+</section>
+
+<section class="wrap split" id="limits">
+  <h2>What doesn’t work</h2>
+  <ul class="limits">
+    <li><b>Sleep</b> Windows doesn’t come back from it: the picture stays frozen. Turn sleep off in Windows.</li>
+    <li><b>Secure Boot</b> The graphics driver isn’t signed by Microsoft, so Windows runs in test mode with Secure Boot off.</li>
+    <li><b>Games with kernel anti-cheat</b> They refuse virtual machines, and we won’t help anyone around that.</li>
+    <li><b>Malware analysis</b> Nobody has reviewed the engine for security. Don’t trust it to hold something hostile.</li>
+    <li><b>Not measured yet</b> 3D graphics, network and USB.</li>
+    <li><b>17 known faults</b> <a href="https://github.com/nxfi777/longmode/blob/main/docs/known-issues.md">Each one is written down</a>, with what it can do to you.</li>
+  </ul>
+</section>
+
+<section class="wrap split">
+  <h2>Where it comes from</h2>
+  <div>
+    <ol class="line">
+      <li><b>Hybrid Hypervisor</b> by Sam Henri Gold: the engine that turns x64 code into Arm code inside a virtual machine.</li>
+      <li><b>Virtual Intel Mac</b> by nfzerox: an app around it that runs the Intel versions of macOS.</li>
+      <li><b>Virtual Aero Glass</b> by HongyuS: the same for Windows, from Vista to 11, with accelerated graphics.</li>
+      <li><b>Longmode</b>: a reworked engine for x64 Windows, with debugging that stops where it should.</li>
+    </ol>
+    <p>About 7,000 lines here are ours. The rest isn’t, and with QEMU that is more than four million. Our changes were written with AI and tested against the original. QEMU doesn’t accept such code, so please never send it there.</p>
+    <p>MIT, with parts under the GPL and other licences. <a href="https://github.com/nxfi777/longmode/blob/main/THIRD_PARTY_NOTICES.md">Who made what, under which licence</a></p>
+  </div>
+</section>
+
+<section class="wrap split" id="build">
+  <h2>Build it</h2>
+  <div>
+    <p>You need a Mac with Apple silicon and macOS 26, Xcode 26 or later, Homebrew, and Windows 11 for x64 from Microsoft with a licence of your own.</p>
+    <div class="shell"><pre><code>git clone https://github.com/nxfi777/longmode
+cd longmode
+scripts/build.sh
+open build/Longmode.app</code></pre></div>
+    <p>The script fetches the parts that aren’t ours to publish and compares their checksums. <a href="https://github.com/nxfi777/longmode/blob/main/docs/BUILDING.md">Every step, and what to do when one fails</a></p>
+  </div>
+</section>
+
+</main>
+<footer>
+  <div class="wrap"><p>Longmode has no connection with Microsoft, Apple, AMD, Intel, QEMU or the authors of the projects it builds on. Windows is a trademark of Microsoft.</p></div>
+</footer>
+<script>
+for (const box of document.querySelectorAll(".shell")) {
+  if (!navigator.clipboard) break
+  const b = document.createElement("button")
+  b.className = "copy"; b.type = "button"; b.textContent = "Copy"
+  b.onclick = async () => { await navigator.clipboard.writeText(box.querySelector("code").textContent); b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy", 2000) }
+  box.append(b)
+}
+</script>
+</body>
+</html>
