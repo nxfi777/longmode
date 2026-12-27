@@ -1,0 +1,17 @@
+# What builds leave behind
+.build/
+/build/
+/Source/Build/
+/Source/HybridHypervisor/Sources/CEngine/generated/
+*.xcresult/
+xcuserdata/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Windows images, disks and machines never belong here
+*.iso
+*.qcow2
+*.vhdx
+*.vintelmac
+!/Source/vendor/**
