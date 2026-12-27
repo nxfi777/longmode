@@ -57,6 +57,5 @@ The graphics libraries and the tools for Windows can be built from source as wel
 
 1. Get the disc image from Microsoft: [Windows 11 for x64 devices](https://www.microsoft.com/software-download/windows11). The Arm version doesn't work here. You need a licence of your own.
 2. Create a new virtual machine and drop the ISO file on the window. "Express Install" puts in Windows, the drivers and the tools by itself.
-3. When Windows is there, turn its sleep off: Settings, System, Power, "Never". [It doesn't wake up again](known-issues.md).
 
 If you already use Virtual Aero Glass: Longmode has its own settings and its own folder in Application Support, and both can stay installed. It opens the same virtual machines. Make a copy of yours first, and never run one machine in both apps at once.

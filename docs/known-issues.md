@@ -4,7 +4,9 @@ What we know to be wrong, in the order in which you are likely to notice it. All
 
 ## You may notice these
 
-**Windows doesn't come back from its own sleep.** The picture stays frozen after waking and the session is lost: in 9 of 9 tries we looked at, 5 with the original engine and 4 with ours. The fault is in the graphics driver inside Windows (`viogpu3d`). It stops its screen clock when Windows falls asleep and never starts it again. On battery Windows falls asleep by itself after 10 idle minutes. Until the driver is repaired, turn sleep off: Settings, System, Power, "Never".
+**Windows can't sleep.** It wouldn't come back. The picture stayed frozen after waking and the session was lost: in 9 of 9 tries we looked at, 5 with the original engine and 4 with ours. The fault is in the graphics driver inside Windows (`viogpu3d`). It stops its screen clock when Windows falls asleep and never starts it again. Until the driver is repaired, the virtual machine says that it has no sleep, so Windows doesn't fall asleep by itself after ten idle minutes on battery either. `VAG_SLEEP=1` offers sleep again, for work on the driver. In Virtual Aero Glass, turn it off yourself: Settings, System, Power, "Never".
+
+One thing follows from it. Windows' power button is set to sleep, so it does nothing now. "Shut Down" in the app needs the tools in Windows. While they don't answer, choose it in Windows' Start menu.
 
 **The window of WinDbg can lag behind.** The last few lines stay invisible, or the prompt still says `*BUSY*`, until something makes the window draw itself again. It can happen to every program that Windows draws with WPF. In our test it happened in every round, with the original engine too, and never without the graphics card, so the fault is in the accelerated graphics. Until it is found, let these programs draw without it. [Microsoft has a switch](https://learn.microsoft.com/en-us/dotnet/desktop/wpf/graphics-multimedia/graphics-rendering-registry-settings) for that. Type this in a console in Windows and start WinDbg again:
 

@@ -80,6 +80,7 @@ About 5,400 lines of the engine and 1,600 of QEMU. [`QEMU_CHANGES.md`](../Source
 - **The disk.** The virtual processor starts a read itself, and finishes it at once if macOS has the data in memory. At a start, what the last start read is fetched in advance.
 - **Starting.** The engine takes over at the first instruction of Windows' boot manager instead of at the kernel.
 - **Old code.** The nine ways mentioned above.
+- **Sleep.** The virtual machine doesn't offer it to Windows, which would never wake up again.
 - **Interrupts that can't be refused.** The original forgets one that arrives while a processor is on its way into the engine. Then Windows hangs when a debugger wants to stop it.
 - **Sound.** The Mac's microphone is open only while Windows records. Before, it was in use for as long as Windows ran.
 - **The processor Windows sees** has no ADX and GFNI. On this chip programs are faster without them.
@@ -118,6 +119,7 @@ They are for finding out which change causes a problem. If one of them makes a d
 | `VAG_NVME_DIRECT=0` | starting disk requests on the virtual processor's own thread |
 | `VAG_NVME_REST=0` | the short pauses for a processor that keeps getting its answers at once (another number: microseconds between two pauses, normally 3000) |
 | `VAG_SATA_PORTS=all` | leaving out SATA ports that have nothing attached |
+| `VAG_SLEEP=1` | a virtual machine without sleep, because Windows [doesn't wake up again](known-issues.md#you-may-notice-these) |
 | `QEMU_AUDIO_SILENCE_SUSPEND=0` | closing sound devices that nobody uses |
 
 One more switch is there for work on drivers. `VAG_COM1` connects Windows' first serial port to a socket instead of the log file, for [a kernel debugger](../Source/HybridHypervisor/Tests/windows-debugger). It takes what QEMU's `-serial` takes, for example `VAG_COM1=unix:/tmp/kd,server=on,wait=off`.

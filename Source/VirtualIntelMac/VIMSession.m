@@ -2419,6 +2419,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSUInteger winVRAMMiB=VIMWindowsEffectiveVRAMMiB(self.machine.guest,config);
         self.launchedWindowsVRAMMiB=winVRAMMiB;
         [baseArguments addObjectsFromArray:VIMWindowsDisplayGlobalArgumentsForVRAM(winChipset,requestedWindowsGPU,windowsNeptuneGPU,winVRAMMiB)];
+        // Windows doesn't wake up again: its graphics driver never restarts the screen's clock. So the machine doesn't offer
+        // sleep. Otherwise Windows takes it by itself after ten idle minutes on battery, or when the power button is pressed,
+        // which is what Shut Down does while the tools in Windows don't answer. VAG_SLEEP=1 offers it, for work on the driver.
+        if(![NSProcessInfo.processInfo.environment[@"VAG_SLEEP"] boolValue])
+            [baseArguments addObjectsFromArray:@[@"-global",[winChipset isEqual:@"q35"]?@"ICH9-LPC.disable_s3=1":@"PIIX4_PM.disable_s3=1"]];
         NSFileManager *winFM=NSFileManager.defaultManager;
         NSString *winStateDir=[self.machine.URL.path stringByAppendingPathComponent:@"State"];
         NSError *stateDirErr=nil;
@@ -8878,6 +8883,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                         return;
                     }
                     self.guestStatus.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.is-shutting-down", @"%@ is shutting down…"),VIMOperatingSystemName(self.machine.guest)];
+                    // Windows may do nothing when its power button is pressed. Then this choice must not stay locked.
+                    NSTask *task=self.task;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+                        if(self.task!=task||!task.running||!self.shutdownRequested)return;
+                        self.shutdownRequested=NO;self.shutdownButton.enabled=YES;
+                        self.guestStatus.stringValue=VIMLocalized(@"session.windows-shutdown-failed", @"The shutdown request couldn’t be sent. Choose Shut Down inside Windows, or use Force Stop.");
+                    });
                 }];
             };
             if(self.windowsAgent.isConnected) {
