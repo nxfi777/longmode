@@ -638,7 +638,7 @@ def _validate_leaf_cert(leaf: X509Certificate, now: datetime, warnings: list[str
                 f'while Key Usage ({", ".join(sorted(ku.bits)) or "empty"}) omits keyCertSign. '
                 f'Windows 7 SP1 SetupAPI/Authenticode rejects this with 0x80096019 '
                 f'(TRUST_E_BASIC_CONSTRAINTS). Regenerate with Basic Constraints CA:FALSE '
-                f'(see docs/CI-SIGNING.md or Source/scripts/generate-win7-test-cert.py).'
+                f'(see Source/scripts/generate-win7-test-cert.py).'
             )
         raise CertValidationError(
             f'Invalid driver signing certificate {label}: end-entity code-signing certificate '

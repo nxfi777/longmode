@@ -96,7 +96,7 @@ function Test-Win7DriverSigningCertificate {
       [void]$errors.Add(
         "Invalid driver signing certificate ${label}: Basic Constraints has CA:TRUE while Key Usage ($($ku.KeyUsages)) omits keyCertSign. " +
         "Windows 7 SP1 SetupAPI/Authenticode rejects this with 0x80096019 (TRUST_E_BASIC_CONSTRAINTS). " +
-        "Regenerate with Basic Constraints CA:FALSE (see docs/CI-SIGNING.md or Source/scripts/generate-win7-test-cert.py)."
+        "Regenerate with Basic Constraints CA:FALSE (see Source/scripts/generate-win7-test-cert.py)."
       )
     } else {
       [void]$errors.Add(

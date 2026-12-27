@@ -62,6 +62,9 @@ EXACT = [
     ("Source/scripts/build-app", "'VirtualAeroGlass.zip'", "'Longmode.zip'"),
     ("Source/scripts/build-app", "'VirtualAeroGlass.dmg'", "'Longmode.dmg'"),
     ("Source/tools/vag-vm-create.py", '"VirtualAeroGlass/1.0"', '"Longmode/1.0"'),
+    # a document that isn't here
+    ("Source/scripts/win7_cert_validation.py", "see docs/CI-SIGNING.md or ", "see "),
+    ("Source/scripts/Win7DriverSigning.ps1", "see docs/CI-SIGNING.md or ", "see "),
 ]
 
 
