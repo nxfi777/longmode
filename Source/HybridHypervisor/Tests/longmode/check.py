@@ -104,6 +104,11 @@ def our_checks():
     add("wakes-8-without", "wakes/run.sh", 51, 20, alone=True, VAG_WAKE="0")
     add("guestidle-quick", "guestidle/run.sh", 8, quick=True, alone=True)
     add("guestidle-without", "guestidle/run.sh", 25, alone=True, VAG_GUEST_IDLE="0")
+    for seed, cpus, (how, fast) in product((71, 72), "248", FLAGS):
+        add(f"nmi-{cpus}-{how}-{seed}", "nmi/run.sh", seed, quick=seed == 71 and cpus == "4" and fast == "1", alone=True, CPUS=cpus, FAST=fast)
+    for how, fast in FLAGS:
+        add(f"nmi-idle-4-{how}", "nmi/run.sh", 73, alone=True, FAST=fast, IDLE="1")
+    add("nmi-4-without", "nmi/run.sh", 71, alone=True, VAG_WAKE="0")
     add("sleep", "sleep/run.sh", quick=True, alone=True)
     add("pollclock", "pollclock/run.sh", quick=True, alone=True)
 

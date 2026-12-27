@@ -1311,6 +1311,12 @@ static bool hvdbt_must_leave(CPUState *cs)
            !cpu_work_list_empty(cs);
 }
 
+/* A non-maskable interrupt or another one that TCG delivers, and could now. With them Windows stops all processors for a debugger or a crash dump. */
+static bool hvdbt_other_interrupt(CPUState *cs)
+{
+    return x86_cpu_pending_interrupt(cs, qatomic_read(&cs->interrupt_request) & OTHER_INTERRUPTS) != 0;
+}
+
 static bool hvdbt_has_interrupt(void *opaque)
 {
     CPUState *cs = opaque;
@@ -3243,8 +3249,11 @@ static void hvdbt_run(CPUState *cs)
     /* Re-check after publishing in_engine: a stop, an exclusive section, a
      * VM stop or queued work that raced with entry would otherwise leave
      * pause_all_vcpus or the work queue waiting for a vCPU that never stops.
-     * The callbacks ask the narrower hvdbt_bql_waits() question. */
-    if (hvdbt_must_leave(cs)) {
+     * The callbacks ask the narrower hvdbt_bql_waits() question.
+     * The same goes for an interrupt that only TCG delivers. Its sender holds
+     * the BQL, which this thread waits for on its way here: it often comes
+     * after TCG's last look, and its kick found this vCPU outside. */
+    if (hvdbt_must_leave(cs) || hvdbt_other_interrupt(cs)) {
         qatomic_set(&cpu->in_engine, false);
         return;
     }
@@ -3307,7 +3316,7 @@ static void hvdbt_kick(CPUState *cs)
     if (cpu_exclusive_pending()) {
         engine_count_exclusive_stop(cpu->engine);
         engine_request_boundary(cpu->engine);
-    } else if (qatomic_read(&cs->stop) || !cpu_work_list_empty(cs)) {
+    } else if (qatomic_read(&cs->stop) || !cpu_work_list_empty(cs) || cpu_test_interrupt(cs, OTHER_INTERRUPTS)) { /* those don't wait until IF is set, as the line below does */
         engine_request_boundary(cpu->engine);
     } else {
         engine_set_irq_line(cpu->engine, true);

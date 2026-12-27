@@ -222,6 +222,7 @@ typedef struct {
     u32 age_turn; // see age_kept
     const BlockEntry *at_block; // what rip_of_pc found last, or null
     const PcMap *at_row;
+    bool at_jump; // and whether that is a jump which leads on from an instruction without code: not exact, but nothing has happened yet either
     u32 resumes_live; // a bit for each of resumes
     Resume resumes[RESUMES];
     CpuidCacheEntry cpuid_cache[16];
@@ -1739,6 +1740,7 @@ static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
         bool e;
         u64 s = stubs_of(pc), rip = rip_of_pc(c->x[R_LR] - 4, &e, found);
         me->at_block = 0;
+        me->at_jump = false;
         *exact = pc == s + STUB_OFF_REP_MOVS_HEAD || pc == s + STUB_OFF_REP_STOS_HEAD ||
                  pc == s + STUB_OFF_REP_PAGE_MOVS_HEAD || pc == s + STUB_OFF_REP_PAGE_STOS_HEAD;
         return rip;
@@ -1747,6 +1749,7 @@ static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
         bool e;
         u64 rip = rip_of_pc(c->x[R_LR] - 4, &e, found);
         me->at_block = 0;
+        me->at_jump = false;
         *exact = false;
         return rip;
     }
@@ -1754,6 +1757,7 @@ static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
     *exact = false;
     *found = b != 0;
     me->at_block = b;
+    me->at_jump = false;
     if (!b)
         return 0;
     PcMap *m = (PcMap *)PRIV(OFF_PCMAP) + b->map_off;
@@ -1771,9 +1775,10 @@ static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
         while (best && m[best - 1].arm_word == word && (leads || w == (0xD4000001u | SVC_DEAD << 5) || (m[best].rip_off & PCMAP_RSP)))
             best--;
         *exact = !leads;
+        me->at_jump = leads;
     }
     if (m[best].rip_off & PCMAP_RSP)
-        *exact = false;
+        *exact = me->at_jump = false;
     me->at_row = &m[best];
     return b->rip + (m[best].rip_off & PCMAP_RIP_OFF);
 }
@@ -8829,6 +8834,8 @@ again:
     u64 rip = rip_of_pc(c->elr, &exact, &found);
     for (u32 i = 0; !exact && i < 8 && past_branch(&c->elr); i++)
         rip = rip_of_pc(c->elr, &exact, &found);
+    if (me->at_jump) // round and round, as in "nop; jmp .": there is no better place to come to, and every step would end here again
+        exact = true;
     if (me->shadow_stepping) {
         if (me->shadow_step_rip != c->irq_shadow_rip) {
             me->shadow_stepping = false; // the protected instruction established a new shadow

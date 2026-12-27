@@ -8,7 +8,7 @@ QEMU is free software under the GNU General Public License, version 2 or later. 
 
 | File in `qemu/` | Change |
 |---|---|
-| `target/i386/tcg/system/hvdbt.c` | The engine takes over at the first instruction of Windows' boot manager instead of at the kernel. Debug registers and the trap flag of 64-bit programs go to the engine. Old flag bits no longer survive when QEMU takes the processor back. |
+| `target/i386/tcg/system/hvdbt.c` | The engine takes over at the first instruction of Windows' boot manager instead of at the kernel. Debug registers and the trap flag of programs go to the engine. Old flag bits no longer survive when QEMU takes the processor back. A non-maskable interrupt that arrives while a processor enters the engine is no longer forgotten. |
 | `target/i386/tcg/system/misc_helper.c` | Hyper-V's guest idle register, and the call with which Windows' loader asks which memory is still zero. |
 | `target/i386/cpu.c`, `target/i386/cpu.h`, `target/i386/kvm/hyperv-proto.h`, `include/hw/hyperv/hyperv-proto.h` | Offers both to Windows. `VAG_CPU_HIDE` hides processor features. |
 | `target/i386/tcg/bpt_helper.c`, `target/i386/tcg/system/bpt_helper.c`, `accel/tcg/watchpoint.c` | A data breakpoint reports every register it meets, as a trap after the instruction, together with a single step. |
