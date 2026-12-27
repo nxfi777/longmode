@@ -2575,6 +2575,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-device",@"isa-serial,chardev=vagagent,index=1",
             @"-monitor",@"none",
             @"-action",@"reboot=shutdown"]];
+        // For a kernel debugger: the first serial port goes where VAG_COM1 says instead of into the log.
+        NSString *com1=NSProcessInfo.processInfo.environment[@"VAG_COM1"];
+        if(com1.length)baseArguments[[baseArguments indexOfObject:@"-serial"]+1]=com1;
         if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue]&&VIMHostHasInternalBattery())
             [baseArguments addObjectsFromArray:@[@"-device",@"acpi-battery,id=acpi-battery0"]];
         self.ephemeralUpdatesSlot=NSNotFound;

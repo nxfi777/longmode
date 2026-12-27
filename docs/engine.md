@@ -64,7 +64,9 @@ A debugger wants to see x64, never Arm. For every block the engine keeps a list 
 
 **Single steps** translate one instruction at a time.
 
-This holds for 64-bit programs. Hardware breakpoints on kernel addresses, breakpoints on ports and single steps in the kernel still go to QEMU's emulator. They stop at the right place, and [a driver of ours checks that](../Source/HybridHypervisor/Tests/windows-driver), but it is slow. `int3` doesn't need any of this and works everywhere.
+This holds for programs, 64-bit and 32-bit. Hardware breakpoints on kernel addresses, breakpoints on ports and single steps in the kernel still go to QEMU's emulator. They stop at the right place, and [a driver of ours checks that](../Source/HybridHypervisor/Tests/windows-driver), but it is slow. `int3` doesn't need any of this and works everywhere.
+
+**Stopping everything.** When a debugger outside wants to stop Windows, or when Windows writes a crash dump, one processor sends all others an interrupt that can't be refused. The engine leaves its translated code at the next place where every register and flag is known, and QEMU's emulator delivers it. [How to stop the kernel from outside](../Source/HybridHypervisor/Tests/windows-debugger)
 
 ## What Longmode changed
 
@@ -78,6 +80,7 @@ About 5,400 lines of the engine and 1,600 of QEMU. [`QEMU_CHANGES.md`](../Source
 - **The disk.** The virtual processor starts a read itself, and finishes it at once if macOS has the data in memory. At a start, what the last start read is fetched in advance.
 - **Starting.** The engine takes over at the first instruction of Windows' boot manager instead of at the kernel.
 - **Old code.** The nine ways mentioned above.
+- **Interrupts that can't be refused.** The original forgets one that arrives while a processor is on its way into the engine. Then Windows hangs when a debugger wants to stop it.
 - **Sound.** The Mac's microphone is open only while Windows records. Before, it was in use for as long as Windows ran.
 - **The processor Windows sees** has no ADX and GFNI. On this chip programs are faster without them.
 
@@ -116,5 +119,7 @@ They are for finding out which change causes a problem. If one of them makes a d
 | `VAG_NVME_REST=0` | the short pauses for a processor that keeps getting its answers at once (another number: microseconds between two pauses, normally 3000) |
 | `VAG_SATA_PORTS=all` | leaving out SATA ports that have nothing attached |
 | `QEMU_AUDIO_SILENCE_SUSPEND=0` | closing sound devices that nobody uses |
+
+One more switch is there for work on drivers. `VAG_COM1` connects Windows' first serial port to a socket instead of the log file, for [a kernel debugger](../Source/HybridHypervisor/Tests/windows-debugger). It takes what QEMU's `-serial` takes, for example `VAG_COM1=unix:/tmp/kd,server=on,wait=off`.
 
 The names begin with `VAG` because they grew inside Virtual Aero Glass. They stay that way so that both projects can compare results.
