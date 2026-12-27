@@ -88,6 +88,7 @@
 /Source/scripts/test-localization
 /Source/probes/localization-tests.m
 /Source/probes/localization-integration-tests.m
+/Source/probes/win7-d3d/d3dprobe.cpp
 /Source/tools/guest-progress-labels.h
 
 # Tests of the Windows side and the app
