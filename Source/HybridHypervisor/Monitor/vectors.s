@@ -295,6 +295,62 @@ _mon_read_d28:
     fmov x0, d28
     ret
 
+// For resume_note and resume_back. x0: room for v0..v31. q0..q23 hold x86 registers, q24..q31 what a block works with.
+    .globl _mon_vec_save
+_mon_vec_save:
+    stp q0, q1, [x0]
+    stp q2, q3, [x0, #32]
+    stp q4, q5, [x0, #64]
+    stp q6, q7, [x0, #96]
+    stp q8, q9, [x0, #128]
+    stp q10, q11, [x0, #160]
+    stp q12, q13, [x0, #192]
+    stp q14, q15, [x0, #224]
+    stp q16, q17, [x0, #256]
+    stp q18, q19, [x0, #288]
+    stp q20, q21, [x0, #320]
+    stp q22, q23, [x0, #352]
+    stp q24, q25, [x0, #384]
+    stp q26, q27, [x0, #416]
+    stp q28, q29, [x0, #448]
+    stp q30, q31, [x0, #480]
+    ret
+
+// Returns 1 if q0..q23 are what they were, and then puts back q24..q31. Otherwise 0, with q24..q31 lost: only where no block is under way.
+    .macro vec_differ from, a, b
+    ldp q24, q25, [x0, #\from]
+    eor v24.16b, v24.16b, v\a\().16b
+    eor v25.16b, v25.16b, v\b\().16b
+    orr v26.16b, v26.16b, v24.16b
+    orr v26.16b, v26.16b, v25.16b
+    .endm
+    .globl _mon_vec_back
+_mon_vec_back:
+    movi v26.2d, #0
+    vec_differ 0, 0, 1
+    vec_differ 32, 2, 3
+    vec_differ 64, 4, 5
+    vec_differ 96, 6, 7
+    vec_differ 128, 8, 9
+    vec_differ 160, 10, 11
+    vec_differ 192, 12, 13
+    vec_differ 224, 14, 15
+    vec_differ 256, 16, 17
+    vec_differ 288, 18, 19
+    vec_differ 320, 20, 21
+    vec_differ 352, 22, 23
+    umaxv b26, v26.16b
+    fmov w1, s26
+    cbz w1, 1f
+    mov w0, #0
+    ret
+1:  ldp q24, q25, [x0, #384]
+    ldp q26, q27, [x0, #416]
+    ldp q28, q29, [x0, #448]
+    ldp q30, q31, [x0, #480]
+    mov w0, #1
+    ret
+
 // ---- EL0 stubs. Fixed offsets, the translator calls them by address; see EngineLayout. ----
     .section __EL0,__stubs,regular,pure_instructions
     .p2align 12
@@ -303,21 +359,14 @@ _stub_base:
 // x16: x86 target. Returns the translation in x22. Keeps NZCV. Clobbers x17, x20, x23.
     .globl _stub_lookup
 _stub_lookup:
-    eor x17, x16, x16, lsr #16
+    crc32cx w17, wzr, x16 // view_hash_first
     and w17, w17, #HASH_MASK
 1:  add x23, x19, x17, lsl #4
-    ldr x20, [x23]
+    ldp x20, x22, [x23] // an entry is always written whole, and FEAT_LSE2 reads it whole
     cbz x20, 2f
     eor x20, x20, x16
     cbnz x20, 3f
-    add x23, x23, x20 // addr dep: order arm load after key load
-    ldr x22, [x23, #8]
-    cbz x22, 2f // a matching key whose value isn't there (or x16==0 hitting an empty slot): let the monitor resolve it, never branch to 0
-    // Re-read key via address dependency on arm (pairs with writer's release tombstone/0 + seq_cst fence).
-    eor x20, x22, x22
-    ldr x20, [x23, x20]
-    eor x20, x20, x16
-    cbnz x20, 2f
+    cbz x22, 2f // the key of a removed entry (x16 == 1), which has no value: let the monitor resolve it, never branch to 0
     // A hit may be code another vCPU or the host published after this vCPU last
     // synchronized. Only its own ISB makes its fetch of that code current: Apple M3
     // (H15) cores otherwise run instructions fetched before the write. The host
@@ -605,7 +654,7 @@ Lshared_probe:
     .globl _stub_lookup_l1
 _stub_lookup_l1:
     cbz x16, 2f
-    eor x17, x16, x16, lsr #16
+    crc32cx w17, wzr, x16 // view_hash_first
     and w17, w17, #HASH_MASK
 1:  add x23, x19, x17, lsl #4
     ldr x20, [x23]
@@ -639,11 +688,19 @@ _stub_lookup_l1:
     sub w17, w17, #1
     cbz w17, 7f
     dmb ish
-    ldr x17, [x23]
+    // The host takes an entry out of the table first and then out of here. So if the table still has it, the host will find this one too. Both halves with one load: the same
+    // address with other code means that it was taken out and put in again while this processor stood still in between, and then nobody comes for what was filled in here.
+    ldp x17, x20, [x23]
     eor x17, x17, x16
+    eor x20, x20, x22
+    orr x17, x17, x20
     cbnz x17, 6f
 7:  ret
-6:  str xzr, [x20, #8]
+6:  add x20, x18, #0xE00, lsl #12
+    eor x17, x16, x16, lsr #4
+    ubfiz x17, x17, #4, #12
+    add x20, x20, x17
+    str xzr, [x20, #8]
     b 2f
 4:  str x17, [x18, #CTX_CODE_SYNCED]
     isb

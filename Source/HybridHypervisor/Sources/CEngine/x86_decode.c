@@ -1294,13 +1294,40 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
 static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
     decode_inner_ctx(rip, in, b, avail, tr_compat, tr_cpl, tr_has_tzcnt, tr_has_avx);
 }
+#ifndef TR_PER_THREAD
+struct TrNear tr_near = {.page = ~0ULL, .lo = ~0ULL};
+#endif
+void tr_near_copy(u32 offset, u32 n) {
+    u64 want = (1ULL << (offset >> 6) | 1ULL << ((offset + n - 1) >> 6)) & ~tr_near.have; // n is 64 at most
+    for (; want; want &= want - 1) {
+        u32 at = (u32)__builtin_ctzll(want) * 64;
+        memcpy((u8 *)tr_near.at + at, tr_near.from + at, 64);
+        tr_near.have |= 1ULL << (at >> 6);
+    }
+}
 void x86_decode(u64 rip, Insn *in) {
     // Decoding is from a buffer with zero padding, then checked: the instruction must fit in what was fetched.
-    u8 b[32] = {0};
+    u8 b[32];
     memset(in, 0, sizeof *in);
     in->rip = rip;
     in->no_index = true;
-    int got = tr_fetch(rip, b, 15);
+    int got = 15;
+    if ((rip & ~0xfffULL) == tr_near.page && (rip & 0xfffULL) <= 4096 - 16) {
+        u64 w[4];
+        if (tr_near.from)
+            tr_near_copy((u32)(rip & 0xfffULL), 16);
+        memcpy(w, tr_near.at + (rip & 0xfffULL), 16);
+        w[1] &= ~0ULL >> 8;
+        w[2] = w[3] = 0;
+        memcpy(b, w, 32);
+        if (rip < tr_near.lo)
+            tr_near.lo = rip;
+        if (rip + 15 > tr_near.hi)
+            tr_near.hi = rip + 15;
+    } else {
+        memset(b, 0, 32);
+        got = tr_fetch(rip, b, 15);
+    }
     decode_inner(rip, in, b, got);
     int len = (int)(in->next - rip);
     if (len > 15 || in->next == 0) {

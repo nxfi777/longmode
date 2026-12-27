@@ -12,7 +12,9 @@
 #include <string.h>
 #include "tr_internal.h"
 
+#ifndef TR_PER_THREAD
 u64 tr_ad_page = ~0ULL;
+#endif
 static u32 tr_x87_fold_mask = 7;
 
 
@@ -3852,15 +3854,15 @@ int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_targe
         (list[idx].op != OP_X87 && !is_ftol2_fold_call(&list[idx], live_after, idx)))
         return 0;
     {
-        static int inited = 0;
-        if (!inited) {
+        static int inited = 0; // any thread may be the first, and all find the same
+        if (!__atomic_load_n(&inited, __ATOMIC_ACQUIRE)) {
             const char *m = getenv("LC_HVDBT_X87_FOLD_MASK");
             if (m && *m) {
                 u32 v = 0;
                 for (const char *p = m; *p >= '0' && *p <= '9'; p++) v = v * 10 + (u32)(*p - '0');
                 tr_x87_fold_mask = v;
             }
-            inited = 1;
+            __atomic_store_n(&inited, 1, __ATOMIC_RELEASE);
         }
     }
     X87FoldPlan plan;

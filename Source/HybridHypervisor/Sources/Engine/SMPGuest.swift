@@ -210,8 +210,18 @@ final class SMPCPU: EngineMachine, @unchecked Sendable {
     func mmioWrite(address: UInt64, size: Int, value: UInt64) {}
     func readMSR(_ msr: UInt32) -> UInt64? { 0 }
     func writeMSR(_ msr: UInt32, value: UInt64) -> Bool { true }
+    static let hyperV = ProcessInfo.processInfo.environment["ENGINE_HYPERV"] != nil  // for tests: a hypervisor that says it is Hyper-V and flushes other vCPUs' TLBs when asked to
     func cpuid(leaf: UInt32, subleaf: UInt32) -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32) {
-        CPUIDModel.answer(leaf: leaf, subleaf: subleaf)
+        if Self.hyperV {
+            switch leaf {
+            case 0x4000_0000: return (0x4000_0005, 0x7263_694D, 0x666F_736F, 0x7648_2074)
+            case 0x4000_0001: return (0x3123_7648, 0, 0, 0)
+            case 0x4000_0003: return (1 << 5 | 1 << 6, 0, 0, 0)
+            case 0x4000_0004: return (1 << 2 | 1 << 11, 0, 0, 0)
+            default: break
+            }
+        }
+        return CPUIDModel.answer(leaf: leaf, subleaf: subleaf)
     }
     func syscall(_ state: UnsafeMutablePointer<EngineCtx>, engine: Engine) throws {
         throw EngineError.stop("no shim in the kernel model")

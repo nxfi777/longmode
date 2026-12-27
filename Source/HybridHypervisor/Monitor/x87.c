@@ -1734,6 +1734,12 @@ static bool x87_one(void) {
 // own rip literal and commits before the next, so a fault or a fallback is exactly where it would have been. Memory
 // forms (EL0 moves the operand) and fnstsw ax (EL0 writes ax after) end the run.
 static void x87_op(void) {
+    if (__builtin_expect(me->one | me->watch_on, 0)) { // fldenv, fnstenv, frstor and fnsave: their memory is read and written here
+        u32 lit0 = *(const u32 *)c->elr;
+        if ((lit0 & 0xC0) != 0xC0 && ((lit0 >> 8 & 7) == 1 || (lit0 >> 8 & 7) == 5) && ((lit0 >> 3 & 7) == 4 || (lit0 >> 3 & 7) == 6) &&
+            !watch_svc(c->x[R_AD], (lit0 >> 18 & 1 ? 14 : 28) + ((lit0 >> 8 & 7) == 5 ? 80 : 0)))
+            return;
+    }
     x87_flush_d();
     while (x87_one()) {
         const u32 *next = (const u32 *)c->elr;
@@ -1750,6 +1756,8 @@ static void do_fx(bool save) {
     u8 *area = me->fx_area;
     u64 va = c->x[R_S0], here = rip_here(c->elr - 4);
     bool wide = c->x[R_S2];
+    if (__builtin_expect(me->one | me->watch_on, 0) && !watch_svc(va, 416))
+        return;
     if (c->cr0 & 0xC) {
         c->stat_nm++;
         deliver(7, 0, false, here, false);
@@ -1834,7 +1842,7 @@ static inline void put64(u8 *p, u64 v) { put32(p, (u32)v); put32(p + 4, (u32)(v 
 static inline u64 get64(const u8 *p) { return (u64)get32(p) | (u64)get32(p + 4) << 32; }
 
 // xsave / xsaveopt / xrstor for x87 (bit 0), SSE (bit 1), and AVX YMM_Hi128 (bit 2).
-static void do_xsave(bool save) {
+static void do_xsave_now(bool save) {
     u8 *area = me->fx_area;
     u64 va = c->x[R_S0];
     bool wide = c->x[R_S2];
@@ -2106,4 +2114,30 @@ static void do_xsave(bool save) {
         c->x87_fast &= ~0xFFu;
         x87_fast_sync();
     }
+}
+
+static void do_xsave(bool save) {
+    if (__builtin_expect(!(me->one | me->watch_on), 1)) {
+        do_xsave_now(save);
+        return;
+    }
+    u64 va = c->x[R_S0], parts = ((u64)(u32)c->x[2] << 32 | (u32)c->x[0]) & c->xcr0;
+    u32 ymm = c->compat ? 128 : 256;
+    if (!watch_svc(va, 576 + ymm))
+        return;
+    do_xsave_now(save);
+    if (!me->one)
+        return;
+    me->one_hits = 0; // it reads and writes more than x86 does: by what was asked for
+    watch_note(va + 512, 8, save);
+    if (parts & 1) {
+        watch_note(va, 24, save);
+        watch_note(va + 32, 128, save);
+    }
+    if (parts & 6)
+        watch_note(va + 24, 8, save);
+    if (parts & 2)
+        watch_note(va + 160, ymm, save);
+    if (parts & 4)
+        watch_note(va + 576, ymm, save);
 }

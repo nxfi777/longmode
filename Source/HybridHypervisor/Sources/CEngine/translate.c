@@ -1,46 +1,278 @@
 // Block builder: decodes x86 into a superblock, runs flag liveness, emits AArch64 and side exits, and owns block bookkeeping.
 #include <libkern/OSCacheControl.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
+#define TR_STOPS
 #include "tr_internal.h"
+#include "block-at.h"
+#include "view-hash.h"
+
+#ifdef TR_PER_THREAD
+// What the rest of the program calls first finds the thread's state, at the end of this file. These are the functions themselves.
+#define tr_init tr_init_in
+#define tr_set_walk_mode tr_set_walk_mode_in
+#define tr_guard tr_guard_in
+#define tr_translate tr_translate_in
+#define tr_translate_outside tr_translate_outside_in
+#define tr_link tr_link_in
+#define tr_hash_insert tr_hash_insert_in
+#define tr_invalidate_frame tr_invalidate_frame_in
+#define tr_invalidate_view_va tr_invalidate_view_va_in
+#define tr_invalidate_view_va_batch tr_invalidate_view_va_batch_in
+#define tr_view_forget tr_view_forget_in
+#define tr_view_drop tr_view_drop_in
+#define tr_flush_all tr_flush_all_in
+#define tr_lookup_tail tr_lookup_tail_in
+#define tr_flush_parked tr_flush_parked_in
+__attribute__((noinline)) void tr_init(const TrConfig *config);
+__attribute__((noinline)) void tr_set_walk_mode(uint32_t flags);
+__attribute__((noinline)) void tr_guard(bool on, uint64_t next);
+__attribute__((noinline)) TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single);
+__attribute__((noinline)) TrResult tr_translate_outside(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single, bool (*lock)(void *), void *who);
+__attribute__((noinline)) void tr_link(uint64_t site, int kind, uint64_t arm, int key, uint64_t target);
+__attribute__((noinline)) void tr_hash_insert(int view, uint64_t rip, uint64_t arm);
+__attribute__((noinline)) int tr_invalidate_frame(uint64_t gpa, uint32_t why);
+__attribute__((noinline)) int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, bool keeper);
+__attribute__((noinline)) int tr_invalidate_view_va_batch(const uint64_t *vas, const uint64_t *metas, uint32_t count);
+__attribute__((noinline)) void tr_view_forget(int view);
+__attribute__((noinline)) void tr_view_drop(int view);
+__attribute__((noinline)) void tr_flush_all(void);
+__attribute__((noinline)) void tr_lookup_tail(uint64_t site, uint64_t target);
+__attribute__((noinline)) void tr_flush_parked(bool everything);
+#endif
 
 #define MAX_INSNS 384
 #define MAX_PENDING (MAX_INSNS * 2)
 #define MAX_FWD_FIX (MAX_INSNS * 2)
-#define MAP_BITS 23
-#define MAP_SIZE (1u << MAP_BITS)
 
+// ---- What a block is built with ----
+typedef struct {
+    u32 *site; // the branch to fix up, or NULL for a plain fall-through stub
+    u64 target;
+    int kind; // SVC_DIRECT, SVC_JCC, SVC_CALL
+    int form; // 0 b.cond/cbz (19-bit), 1 b/bl (26-bit), 2 tbz (unused)
+} Pending;
+typedef struct {
+    u32 *site;
+    int target_idx;
+    int form; // 0: 19-bit b.cond/cbz, 1: 26-bit b, 2: 14-bit tbz
+} FwdFix;
+#define MAX_L1_MISS 64
+typedef struct {
+    u32 *cbz_rip;
+    u32 *cbz0;
+    u32 *cbz_base;
+    u32 *cbnz_tag;
+    u32 *cbnz_recheck;
+    u32 *br_site;
+    bool is_call;
+    bool is_hash_inline;
+} L1MissSite;
+typedef struct {
+    u32 *site;
+    int form;
+} PeelFix;
+// The fast path for a run of len instructions, then a branch to the ordinary code (or straight fall-through when ool).
+typedef struct {
+    u32 *branch_site;
+    u32 *resume_at;
+    int start_idx;
+    int len;
+    bool is_tbz;
+} StackRunSlow;
+#define MAX_STK_SLOTS 8
+#define LEG32_BORROW_SLOTS 6
+#define LEG32_BORROW_BASE 10 // ARM64 x10..x15 (unused in 32-bit x86; w8/w9 used by emit_x87_res.c)
+
+typedef struct {
+    u8 base;       // 4 (ESP/RSP) or 5 (EBP/RBP)
+    u8 sz;         // 4 or 8
+    i32 disp;
+    int8_t gpr_alias;  // guest GPR (0..15) holding exact value, or -1
+    int8_t mirror_reg; // ARM64 x10..x15 in TR_WALK_LEGACY32, or -1
+    bool valid;
+    bool hoisted;
+    u32 rows; // how many boundaries the block had when the slot's value became known
+} StkSlot;
+// Page cache for fetch_walk, for one translation (keyed by CR3/CPL/paging_flags).
+#define FETCH_CACHE_SLOTS 8u
+// Room for the biggest block, as part_full leaves in the code cache and its tables.
+#define OWN_WORDS (0x80000u / 4)
+#define OWN_MAP (MAX_INSNS * 8)
+#define OWN_DEOPTS 256
+#define OWN_CALLS 4096
+
+// Set again for each block, by the thread that builds it.
+typedef struct {
+    // The asking vCPU's paging.
+    u32 walk_paging_flags;
+    bool guard; // see tr_guard
+    u64 guard_next;
+    int walk_cpl;
+    u64 walk_cr3;
+    u64 fetch_cache_va[FETCH_CACHE_SLOTS];
+    u64 fetch_cache_gpa[FETCH_CACHE_SLOTS];
+    u8 fetch_cache_valid;
+    u8 fetch_cache_next;
+    u32 fetch_cache_paging_flags;
+    u64 fetch_cache_cr3;
+    int fetch_cache_cpl;
+    u64 fetch_lo, fetch_hi; // all a translation has read
+
+    int pend_count;
+    int pend_key; // the key of the block being built, and its page
+    u64 pend_page;
+    int fwd_count;
+    int l1_miss_count;
+    const Insn *block_insns;
+    int insn_total;
+    bool tr_peel_pass0;
+    int tr_peel_phase_lo;
+    u64 tr_peel_loop_rip;
+    int peel_fix_count;
+    int stack_run_count;
+    i32 ret_ahead; // how far x4 is past x86's rsp at the ret that ends a run, see stack_moves()
+    int stk_hoist_cnt;
+    int stk_borrow_limit;
+    u32 stk_mirror_rr;
+    StkSlot stk_cache[MAX_STK_SLOTS];
+    PeelFix peel_fix[16];
+    StackRunSlow stack_runs[16];
+    L1MissSite l1_miss[MAX_L1_MISS];
+    Pending pend[MAX_PENDING];
+    FwdFix fwd_fix[MAX_FWD_FIX];
+    u32 *insn_arm[MAX_INSNS];
+
+    // do_translate's own.
+    Insn list[MAX_INSNS];
+    u8 live_after[MAX_INSNS], live_before[MAX_INSNS];
+    u8 arch_live_after[MAX_INSNS], arch_live_before[MAX_INSNS];
+    u8 muldiv_hi_live[MAX_INSNS];
+    u16 zext32_before[MAX_INSNS];
+    bool zseen[MAX_INSNS];
+    YmmInsnHint ymm_hints[MAX_INSNS];
+    // Counted while building, and added to `stats` by who holds the translator lock.
+    u64 insns;
+    u64 op_insns[128], op_words[128];
+    u64 read_sum[2]; // for HostBlock, see sum_reads
+    u16 read_off, read_bytes;
+    // Breakpoints on code (code_stop_at in EngineCtx): the list this block goes by, and the addresses of it on the block's page.
+    u32 stop_gen, stops;
+    u64 stop_at[CODE_STOPS];
+    FlagDeopt *deopt_out; // where commit_deopt_slot puts them
+
+    // ---- Building without the translator lock ----
+    // Everything goes here first, as nobody can say yet where in the code cache the block will be. See tr_translate_outside.
+    bool outside; // until the lock is taken to publish the block
+    bool own; // until it is moved into the code cache
+    bool gave_up; // it takes the lock to build this one
+    bool locked, busy;
+    bool aligned; // a loop in it is aligned
+    bool mixed; // the list has instructions twice, and is no longer in the order of their addresses
+    bool (*lock)(void *);
+    void *lock_who;
+    u32 own_first; // where in the code cache own_code[0] is taken to be
+    u32 own_calls_count;
+    u32 *own_calls[OWN_CALLS]; // the branches to stubs in it, which depend on that
+    u32 own_map_used[2], own_deopt_used[2];
+    const u32 *rows; // of the map, used so far in each part
+    PcMap own_map[OWN_MAP];
+    FlagDeopt own_deopts[OWN_DEOPTS];
+    _Alignas(64) u8 own_page[4096]; // the bytes of the page it is read from, as far as they were read
+    _Alignas(64) u32 own_code[OWN_WORDS];
+} TrBuild;
+#ifdef TR_PER_THREAD
+#define MAX_WORKS 1024
+static pthread_mutex_t works_lock = PTHREAD_MUTEX_INITIALIZER;
+static TrWork *works[MAX_WORKS];
+static u32 works_count;
+#define BLD TR_WORK_AT(TrBuild, TR_WORK_BUILD)
+#else
+static TrBuild build_state = {.stk_borrow_limit = LEG32_BORROW_SLOTS};
+#define BLD (&build_state)
+#endif
+#define walk_paging_flags (BLD->walk_paging_flags)
+#define walk_cpl (BLD->walk_cpl)
+#define walk_cr3 (BLD->walk_cr3)
+#define fetch_cache_va (BLD->fetch_cache_va)
+#define fetch_cache_gpa (BLD->fetch_cache_gpa)
+#define fetch_cache_valid (BLD->fetch_cache_valid)
+#define fetch_cache_next (BLD->fetch_cache_next)
+#define fetch_cache_paging_flags (BLD->fetch_cache_paging_flags)
+#define fetch_cache_cr3 (BLD->fetch_cache_cr3)
+#define fetch_cache_cpl (BLD->fetch_cache_cpl)
+#define fetch_lo (BLD->fetch_lo)
+#define fetch_hi (BLD->fetch_hi)
+#define pend_count (BLD->pend_count)
+#define pend_key (BLD->pend_key)
+#define pend_page (BLD->pend_page)
+#define fwd_count (BLD->fwd_count)
+#define l1_miss_count (BLD->l1_miss_count)
+#define block_insns (BLD->block_insns)
+#define insn_total (BLD->insn_total)
+#define tr_peel_pass0 (BLD->tr_peel_pass0)
+#define tr_peel_phase_lo (BLD->tr_peel_phase_lo)
+#define tr_peel_loop_rip (BLD->tr_peel_loop_rip)
+#define peel_fix_count (BLD->peel_fix_count)
+#define stack_run_count (BLD->stack_run_count)
+#define stk_hoist_cnt (BLD->stk_hoist_cnt)
+#define stk_borrow_limit (BLD->stk_borrow_limit)
+#define stk_mirror_rr (BLD->stk_mirror_rr)
+#define stk_cache (BLD->stk_cache)
+#define peel_fix (BLD->peel_fix)
+#define stack_runs (BLD->stack_runs)
+#define l1_miss (BLD->l1_miss)
+#define pend (BLD->pend)
+#define fwd_fix (BLD->fwd_fix)
+#define insn_arm (BLD->insn_arm)
+
+#ifndef TR_PER_THREAD
 u32 *tr_cc;
-bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_has_i8mm, tr_has_cssc, tr_hybrid, tr_no_bulk_rep;
-bool tr_opt_ymm_cache = true, tr_opt_pmovmskb_shrn = true;
-u32 tr_x87_stubs_mask;
-u32 tr_x87_mode = X87_MODE_ACCURATE;
-bool tr_x87_turbo;
+bool tr_has_avx;
 bool tr_x87_resident;
-static bool tr_no_x87_res;
-static bool tr_no_l1_lookup;
-static bool tr_no_inline_hash;
-static bool tr_no_fwd_dag;
-static bool tr_no_flag_deopt;
 bool tr_fpcr_merges_scalar;
-static bool tr_no_afp;
-bool tr_profile_shift_helpers;
-bool tr_inline_shr8;
-bool tr_page_rep;
-bool tr_recip_tables;
 int tr_cpl;
 bool tr_compat;
-bool tr_single_step;
+bool tr_single_step, tr_step;
 u32 tr_const_gpr_mask;
 u64 tr_const_gpr[16];
 u32 tr_zext8_mask;
 u32 tr_zext16_mask;
 u16 tr_zext32_cur;
+u32 tr_byte_masks;
 bool tr_edx_is_cdq, tr_rdx_is_cqo;
+int cur_part;
+#endif
+
+// ---- Settings and tables, one set for the VM ----
+bool tr_precise_flags, tr_has_tzcnt, tr_has_i8mm, tr_has_cssc, tr_hybrid, tr_no_bulk_rep;
+bool tr_opt_ymm_cache = true, tr_opt_pmovmskb_shrn = true;
+u32 tr_x87_stubs_mask;
+u32 tr_x87_mode = X87_MODE_ACCURATE;
+bool tr_x87_turbo;
+static bool tr_no_x87_res;
+static bool tr_no_l1_lookup;
+static bool tr_no_early_tails; // for comparison: exits from frame-shared code to other pages start as stubs
+static bool tr_no_outside; // for comparison: blocks are built with the translator lock held
+static bool tr_no_ret_points; // for comparison: the code after a call can't be entered from elsewhere
+static bool tr_no_inline_hash;
+static bool tr_no_fwd_dag;
+static bool tr_no_fwd_kernel; // VAG_FWD_KERNEL=0: the arms of forward jumps stay outside in the 64-bit kernel's blocks
+static bool tr_no_flag_deopt;
+static bool tr_no_stack_moves;
+bool tr_no_string_look; // VAG_STRING_LOOK=0: see emit_pcmpistri_none
+static bool tr_no_turned_loops; // VAG_TURN_LOOPS=0: see turn_loops
+bool tr_no_byte_bits; // VAG_BYTE_BITS=0: see emit_pmovmskb
+static bool tr_no_afp;
+bool tr_profile_shift_helpers;
+bool tr_inline_shr8;
+bool tr_page_rep;
+bool tr_recip_tables;
 u64 tr_stub_lookup, tr_stub_ret_miss, tr_stub_pushf, tr_stub_sahf;
 
 static TrConfig cfg;
@@ -62,16 +294,22 @@ static u32 flag_deopt_used[2] = {0, (OFF_FLAG_DEOPT2 - OFF_FLAG_DEOPT) / sizeof(
 static u32 *cc_cursor[2];
 static u32 *island_cursor[3]; // 0 = Part 0 bank A (OFF_STUBS), 1 = Part 0 bank B (OFF_STUBS_0B), 2 = Part 1 (OFF_STUBS2)
 static u32 shared_hash_used;
-int cur_part;
 static EngineCtx *ctx_ptr;
 static void code_published(void);
 
-static inline int cc_bank(const u32 *p) {
-    u32 w = (u32)(p - cc_base);
+// The place in the code cache of a word of code. For one in the thread's own memory, the place it is expected to get.
+static inline u32 cc_word(const u32 *p) {
+    if (BLD->own && p >= BLD->own_code && p < BLD->own_code + OWN_WORDS)
+        return BLD->own_first + (u32)(p - BLD->own_code);
+    return (u32)(p - cc_base);
+}
+
+static inline int bank_of(u32 w) {
     if (w >= CC_PART2_WORD)
         return 2;
     return w >= CC0_HALF_WORD ? 1 : 0;
 }
+static inline int cc_bank(const u32 *p) { return bank_of(cc_word(p)); }
 
 static inline u64 bank_stubs_off(int bank) {
     return bank == 0 ? OFF_STUBS : (bank == 1 ? OFF_STUBS_0B : OFF_STUBS2);
@@ -81,23 +319,27 @@ u64 tr_stub_delta(void) {
     return bank_stubs_off(cc_bank(tr_cc)) - OFF_STUBS;
 }
 
-static inline void cc_skip_stubs(int part) {
+// Where the next block of a part goes: never where it could run into the stubs.
+static inline u32 *cc_next(int part) {
+    u32 *at = cc_cursor[part];
     if (part == 0) {
         u32 *s0_lo = cc_base + (OFF_STUBS - OFF_CC) / 4;
         u32 *s0_hi = s0_lo + STUBS_BYTES / 4;
-        if (cc_cursor[0] < s0_lo && (u8 *)s0_lo - (u8 *)cc_cursor[0] < 0x40000)
-            cc_cursor[0] = s0_hi;
+        if (at < s0_lo && (u8 *)s0_lo - (u8 *)at < 0x40000)
+            at = s0_hi;
         u32 *s1_lo = cc_base + (OFF_STUBS_0B - OFF_CC) / 4;
         u32 *s1_hi = s1_lo + STUBS_BYTES / 4;
-        if (cc_cursor[0] < s1_lo && (u8 *)s1_lo - (u8 *)cc_cursor[0] < 0x40000)
-            cc_cursor[0] = s1_hi;
+        if (at < s1_lo && (u8 *)s1_lo - (u8 *)at < 0x40000)
+            at = s1_hi;
     } else {
         u32 *s_lo = cc_base + (OFF_STUBS2 - OFF_CC) / 4;
         u32 *s_hi = s_lo + STUBS_BYTES / 4;
-        if (cc_cursor[1] < s_lo && (u8 *)s_lo - (u8 *)cc_cursor[1] < 0x40000)
-            cc_cursor[1] = s_hi;
+        if (at < s_lo && (u8 *)s_lo - (u8 *)at < 0x40000)
+            at = s_hi;
     }
+    return at;
 }
+static inline void cc_skip_stubs(int part) { cc_cursor[part] = cc_next(part); }
 
 typedef struct {
     u64 rip;
@@ -112,8 +354,8 @@ typedef struct {
     // For reuse. Only a block on one frame is ever reused, so the chains here are its first ones.
     bool on_frame, on_page, on_view, compat, avx;
     u8 cpl;
-    u16 read_off, read_bytes; // what translating it read of its frame, a copy of which is at read_copy. 0 bytes: never reused
-    u32 read_copy;
+    u16 read_off, read_bytes; // what translating it read of its frame. 0 bytes: never reused
+    u64 read_sum[2]; // read_sum() of those bytes
     u32 first_word; // its entry word, which a kill overwrites
     u32 island_word[2]; // cached 3-word far-branch island offset from cc_base per bank (0 = bank A/Part 1, 1 = bank B), or 0
 } HostBlock;
@@ -121,9 +363,10 @@ static HostBlock *hblocks;
 static u32 *hblock_entry_words; // compact mirror of hblocks[i].entry_word for cache-friendly binary search
 static HostBlock *last_tr_block; // last block returned by tr_translate under translatorLock
 static u32 hblock_count[2];
+static u32 ret_entries[2]; // return points entered as blocks of their own: the last rows of each part, as the first are sorted by where the code is
 // Only domain blocks (part 0) need this sidecar: 32 bytes * BLOCKS_MAX = 16 MiB, allocated only for the prototype.
 // Bits are a superset: replacement, forgetting and view reuse may leave stale bits, never omit a published target.
-static u64 (*shared_hash_views)[MAX_VIEWS / 64];
+static u64 (*shared_hash_views)[MAX_VIEWS / 64]; // at OFF_HASH_VIEWS: the monitor sets bits too
 #define BLOCK_BASE(part) ((part) ? BLOCKS_MAX : 0)
 #define BLOCK_TABLE_PART2 ((OFF_BLOCKS2 - OFF_BLOCKS) / sizeof(BlockEntry))
 #define KEY_PART(key) (((key) & KEY_DOMAIN) ? 0 : 1)
@@ -139,13 +382,16 @@ static u32 view_head[MAX_VIEWS]; // block index + 1
 
 static inline u32 page_slot(u64 va) { return (u32)(va >> 12) & (PAGE_HEADS - 1); }
 
-// Lookup: (view, rip) to block index + 1. Open addressing, deleted entries keep probing.
+// Lookup: (view, rip) to block index + 1. A row is one cache line and holds the entries of 256 bytes of code under one key, with those of other places that
+// hash there, as the translator asks about addresses near each other. A row is filled from its start, and full ones go on into the next.
 typedef struct {
-    u64 rip;
-    u32 view;
-    u32 block; // 0 empty, ~0 deleted, otherwise index + 1
+    u32 tag; // more of the hash: the block it names says whether it is the one
+    u32 block; // 0 empty, ~0 deleted (only in rows that were full once), otherwise index + 1, with MAP_RET for a return point inside that block
 } MapEntry;
+#define MAP_ROW 16
+#define MAP_RET 0x80000000u
 static MapEntry *block_map;
+static u32 map_row_bits;
 
 static TrStats stats;
 static mach_timebase_info_data_t invalidation_timebase;
@@ -157,75 +403,119 @@ static u64 invalidation_ns(u64 ticks) {
 static const char *stop_reasons[4096];
 static u32 stop_reason_count;
 
-u64 tr_cc_va(const u32 *p) { return PRIV_VA + OFF_CC + (u64)((const u8 *)p - (const u8 *)cc_base); }
+// Whoever asks this of the write cursor is about to write a branch to a stub there: one that must be set again if the block ends up elsewhere.
+u64 tr_cc_va(const u32 *p) {
+    if (BLD->own && p == tr_cc) {
+        if (BLD->own_calls_count < OWN_CALLS)
+            BLD->own_calls[BLD->own_calls_count++] = tr_cc;
+        else
+            BLD->gave_up = true;
+    }
+    return PRIV_VA + OFF_CC + (u64)cc_word(p) * 4;
+}
 static u32 *cc_host(u64 va) { return (u32 *)((u8 *)cc_base + (va - PRIV_VA - OFF_CC)); }
 
-static u32 map_hash(int view, u64 rip) { return (u32)((rip ^ ((u64)view << 40)) * 0x9E3779B97F4A7C15ULL >> (64 - MAP_BITS)); }
+static inline u64 map_mix(int view, u64 rip) { return (rip >> 8 ^ (u64)(u32)view << 32) * 0x9E3779B97F4A7C15ULL; }
+static inline u32 map_tag(u64 mix, u64 rip) { return (u32)(mix >> 8) + (u32)(rip & 0xff) * 0x01000193u; }
+static inline MapEntry *map_row(u64 mix) { return block_map + (mix >> (64 - map_row_bits)) * MAP_ROW; }
+static inline MapEntry *map_next_row(MapEntry *row) { return row + MAP_ROW == block_map + ((u64)MAP_ROW << map_row_bits) ? block_map : row + MAP_ROW; }
+static inline void map_prefetch(int view, u64 rip) { __builtin_prefetch(map_row(map_mix(view, rip))); }
 
 static u32 map_find(int view, u64 rip) {
-    for (u32 h = map_hash(view, rip);; h = (h + 1) & (MAP_SIZE - 1)) {
-        MapEntry *e = &block_map[h];
-        if (!e->block)
+    u64 mix = map_mix(view, rip);
+    u32 tag = map_tag(mix, rip);
+    for (MapEntry *row = map_row(mix);; row = map_next_row(row))
+        for (int i = 0; i < MAP_ROW; i++) {
+            u32 it = __atomic_load_n(&row[i].block, __ATOMIC_RELAXED); // once: without the translator lock this is a hint, but must name a block there is
+            if (!it)
+                return 0;
+            if (row[i].tag == tag && !(it & MAP_RET) && hblocks[it - 1].rip == rip && hblocks[it - 1].view == (u32)view)
+                return it;
+        }
+}
+
+// The block this address was last a return point of, or 0. The caller checks that it still is.
+static u32 map_find_ret(int view, u64 rip) {
+    u64 mix = map_mix(view, rip);
+    u32 tag = map_tag(mix, rip);
+    MapEntry *row = map_row(mix);
+    for (int i = 0; i < MAP_ROW; i++) {
+        u32 it = __atomic_load_n(&row[i].block, __ATOMIC_RELAXED);
+        if (!it)
             return 0;
-        if (e->block != ~0u && e->rip == rip && e->view == (u32)view)
-            return e->block;
+        if (row[i].tag == tag && it != ~0u && (it & MAP_RET))
+            return it & ~MAP_RET;
     }
+    return 0;
 }
-// Live and deleted entry counts. Deleted entries only go away on a flush, and
-// a long-running guest that kills millions of blocks (Sequoia's first boot)
-// fills the table with them until every miss probes thousands of slots, so
-// rebuild once live plus deleted passes half the table.
-static u32 map_live, map_dead;
-static void map_rebuild(void);
+
 static void map_insert(int view, u64 rip, u32 block) {
-    if (map_live + map_dead >= MAP_SIZE / 2 && map_dead >= MAP_SIZE / 8)
-        map_rebuild();
-    for (u32 h = map_hash(view, rip);; h = (h + 1) & (MAP_SIZE - 1)) {
-        MapEntry *e = &block_map[h];
-        if (!e->block || e->block == ~0u) {
-            if (e->block)
-                map_dead--;
-            map_live++;
-            e->rip = rip;
-            e->view = (u32)view;
-            e->block = block;
-            return;
-        }
-    }
-}
-static void map_remove(int view, u64 rip) {
-    for (u32 h = map_hash(view, rip);; h = (h + 1) & (MAP_SIZE - 1)) {
-        MapEntry *e = &block_map[h];
-        if (!e->block)
-            return;
-        if (e->block != ~0u && e->rip == rip && e->view == (u32)view) {
-            e->block = ~0u;
-            map_live--;
-            map_dead++;
-            return;
-        }
-    }
-}
-static void map_rebuild(void) {
-    u32 n = 0;
-    for (u32 i = 0; i < MAP_SIZE; i++)
-        n += block_map[i].block && block_map[i].block != ~0u;
-    MapEntry *keep = malloc((size_t)(n ? n : 1) * sizeof(MapEntry));
-    n = 0;
-    for (u32 i = 0; i < MAP_SIZE; i++)
-        if (block_map[i].block && block_map[i].block != ~0u)
-            keep[n++] = block_map[i];
-    memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
-    map_live = map_dead = 0;
-    stats.map_rebuilds++;
-    for (u32 i = 0; i < n; i++)
-        for (u32 h = map_hash((int)keep[i].view, keep[i].rip);; h = (h + 1) & (MAP_SIZE - 1))
-            if (!block_map[h].block) {
-                block_map[h] = keep[i];
-                map_live++;
-                break;
+    u64 mix = map_mix(view, rip);
+    u32 tag = map_tag(mix, rip);
+    for (MapEntry *row = map_row(mix);; row = map_next_row(row)) {
+        int ret = -1;
+        for (int i = 0; i < MAP_ROW; i++) {
+            u32 it = row[i].block;
+            if (!it || it == ~0u || (row[i].tag == tag && (it & MAP_RET))) {
+                row[i] = (MapEntry){tag, block};
+                return;
             }
-    free(keep);
+            if (it & MAP_RET)
+                ret = i;
+        }
+        if (ret >= 0) { // return points are only worth a copy
+            row[ret] = (MapEntry){tag, block};
+            return;
+        }
+    }
+}
+
+static void map_insert_ret(int view, u64 rip, u32 block) {
+    u64 mix = map_mix(view, rip);
+    u32 tag = map_tag(mix, rip);
+    MapEntry *row = map_row(mix);
+    for (int i = 0; i < MAP_ROW; i++) {
+        u32 it = row[i].block;
+        if (!it || it == ~0u || row[i].tag == tag) {
+            if (!it || it == ~0u || (it & MAP_RET))
+                row[i] = (MapEntry){tag, block | MAP_RET};
+            return;
+        }
+    }
+}
+
+static void map_remove_at(MapEntry *row, int i) {
+    if (row[MAP_ROW - 1].block) { // what didn't fit went on into the next row
+        row[i].block = ~0u;
+        return;
+    }
+    int last = i;
+    while (row[last + 1].block)
+        last++;
+    row[i] = row[last];
+    row[last].block = 0;
+}
+
+static void map_remove(u32 idx) {
+    u64 rip = hblocks[idx].rip, mix = map_mix((int)hblocks[idx].view, rip);
+    for (MapEntry *row = map_row(mix);; row = map_next_row(row))
+        for (int i = 0; i < MAP_ROW; i++) {
+            if (!row[i].block)
+                return;
+            if (row[i].block == idx + 1) {
+                map_remove_at(row, i);
+                return;
+            }
+        }
+}
+
+// Everything of the private part, whose rows are about to be used again.
+static void map_drop_private(void) {
+    MapEntry *end = block_map + ((u64)MAP_ROW << map_row_bits);
+    for (MapEntry *row = block_map; row < end; row += MAP_ROW)
+        for (int i = MAP_ROW - 1; i >= 0; i--)
+            if (row[i].block && row[i].block != ~0u && (row[i].block & ~MAP_RET) > BLOCKS_MAX)
+                map_remove_at(row, i);
 }
 
 static u8 *ram_at(u64 gpa) { return cfg.ram + (cfg.ram_below_4g && gpa >= 1ULL << 32 ? gpa - (1ULL << 32) + cfg.ram_below_4g : gpa); }
@@ -235,10 +525,13 @@ static bool is_ram(u64 gpa) { return gpa < cfg.ram_size && (cfg.priv[OFF_PAGEINF
 // those entries identical, and a change to them invalidates through the page-table write path. Everything else belongs to one view.
 #define KEY_DOMAIN 0x40000000
 static int view_high;
-static u32 walk_paging_flags;
 
 void tr_set_walk_mode(uint32_t flags) {
     walk_paging_flags = flags;
+}
+void tr_guard(bool on, uint64_t next) {
+    BLD->guard = on;
+    BLD->guard_next = next;
 }
 
 // A rip under a page directory that several address spaces share maps the same bytes in all of them, so one translation serves them all. The last page stays out,
@@ -292,8 +585,6 @@ static int shared_user_key(u64 cr3, int cpl, u64 rip) {
     return 0;
 }
 
-static u64 walk_cr3;
-static int walk_cpl;
 static bool fetch_walk(u64 va, u64 *gpa);
 
 static bool frame_has_live_other_private_block(u64 pfn, int view, int cpl) {
@@ -346,12 +637,17 @@ static int pfn_user_key(int view, u64 cr3, int cpl, u64 rip) {
         tag = 1;
     u32 seen = frame_first_cr3[pfn];
     if (!seen) {
-        frame_first_cr3[pfn] = tag;
+        if (!BLD->outside)
+            frame_first_cr3[pfn] = tag;
         return 0;
     }
     if (seen == tag)
         return 0;
     if (!(seen & FRAME_SHARED_BIT)) {
+        if (BLD->outside) {
+            BLD->gave_up = true;
+            return 0;
+        }
         if (!frame_has_live_other_private_block(pfn, view, cpl)) {
             frame_first_cr3[pfn] = tag;
             return 0;
@@ -392,27 +688,17 @@ static int block_key(int view, u64 cr3, int cpl, u64 rip, bool single) {
 }
 
 // ---- Guest memory, host's read-only view ----
-static u64 walk_cr3;
-static int walk_cpl;
 #define X_P 1ULL
 #define X_US 4ULL
 #define X_PS 0x80ULL
 #define X_NX (1ULL << 63)
 #define X_ADDR 0x000FFFFFFFFFF000ULL
 
-// Per-translation 8-entry page cache for fetch_walk (keyed by CR3/CPL/paging_flags).
-#define FETCH_CACHE_SLOTS 8u
-static u64 fetch_cache_va[FETCH_CACHE_SLOTS];
-static u64 fetch_cache_gpa[FETCH_CACHE_SLOTS];
-static u8 fetch_cache_valid;
-static u8 fetch_cache_next;
-static u32 fetch_cache_paging_flags;
-static u64 fetch_cache_cr3;
-static int fetch_cache_cpl;
-
 static inline void fetch_cache_reset(void) {
     fetch_cache_valid = 0;
     fetch_cache_next = 0;
+    tr_near.page = ~0ULL;
+    tr_near.from = NULL;
 }
 
 // Instruction-fetch walk. Returns false for anything that would be a fetch fault. Permission intersection as the monitor does it.
@@ -532,7 +818,12 @@ static bool fetch_walk(u64 va, u64 *gpa) {
     return true;
 }
 
-static u64 fetch_lo, fetch_hi; // all a translation has read
+static inline void fetch_span(void) { // with what the decoder took straight from tr_near
+    if (tr_near.lo < fetch_lo)
+        fetch_lo = tr_near.lo;
+    if (tr_near.hi > fetch_hi)
+        fetch_hi = tr_near.hi;
+}
 
 // ---- Inert analyzed-input recurrence census ----
 // One entry per direct-mapped identity, full population: this is not a sampled cache with an inflated retention budget.
@@ -704,6 +995,19 @@ int tr_fetch(u64 va, u8 *out, int n) {
     if (walk_paging_flags & TR_WALK_LEGACY32)
         va = (u32)va;
     int got = 0;
+    if (BLD->outside && ((va & ~0xfffULL) != tr_near.page || (va & 0xfffULL) + (u64)n > 4096)) { // without the translator lock: the block's page, and nothing else
+        BLD->gave_up = true;
+        return 0;
+    }
+    if (tr_near.from && (va & ~0xfffULL) == tr_near.page && (va & 0xfffULL) + (u64)n <= 4096) { // the copy the block is built from
+        tr_near_copy((u32)(va & 0xfffULL), (u32)n);
+        memcpy(out, tr_near.at + (va & 0xfffULL), (size_t)n);
+        if (va < tr_near.lo)
+            tr_near.lo = va;
+        if (va + (u64)n > tr_near.hi)
+            tr_near.hi = va + (u64)n;
+        return n;
+    }
     if (cfg.profile_compile_inputs)
         compile_inputs_request(va, n);
     if (va < fetch_lo)
@@ -722,13 +1026,22 @@ int tr_fetch(u64 va, u8 *out, int n) {
         int chunk = 4096 - (int)(cur & 0xfff);
         if (chunk > n - got)
             chunk = n - got;
-        memcpy(out + got, ram_at(gpa), chunk);
-        if (cfg.profile_compile_inputs)
+        const bool copied = tr_near.from && (cur & ~0xfffULL) == tr_near.page;
+        if (copied)
+            tr_near_copy((u32)(cur & 0xfff), (u32)chunk);
+        memcpy(out + got, copied ? tr_near.at + (cur & 0xfff) : ram_at(gpa), chunk);
+        if (cfg.profile_compile_inputs) {
             compile_inputs_read(cur, out + got, chunk, gpa);
+        } else if (!tr_near.from) {
+            tr_near.at = ram_at(gpa & ~0xfffULL);
+            tr_near.page = cur & ~0xfffULL;
+        }
         got += chunk;
     }
     return got;
 }
+
+// The 15 bytes an instruction can take, followed by zeros. Same bookkeeping as tr_fetch, which does the page changes.
 
 // With several vCPUs a block is found the moment it exists, by vCPUs that may already have seen a later store. So its bytes must be read
 // protected. A writer clears the mark before it takes the translator lock to kill, so a mark seen here means any later store kills what this reads.
@@ -745,6 +1058,8 @@ static int insn_reads(const Insn *in) {
     int r = in->reads;
     if (tr_precise_flags && in->memop)
         r = F_ARITH; // a fault here shows every flag in the x86 exception frame
+    if (in->op == OP_INT3 || in->op == OP_INT) // the frame has them, and a debugger that put its breakpoint on a conditional jump runs that jump with them
+        r = F_ARITH;
     return r;
 }
 
@@ -769,10 +1084,39 @@ static void flags_decode(u64 rip, Insn *out, const Insn *block, int count) {
         x86_decode(rip, out);
 }
 
+// ---- Breakpoints on code ----
+// A block ends before an address that may have one, and the one that begins there asks the monitor first (SVC_CODE_STOP) and has no other instruction. So nothing gets past such an
+// address without asking, and code without one is as fast as ever. The monitor kills the blocks of the page's frame after it has changed the list, with the translator lock held.
+static void stops_on_page(u64 page) {
+    BLD->stop_gen = __atomic_load_n(&ctx_ptr->code_stop_gen, __ATOMIC_ACQUIRE);
+    BLD->stops = 0;
+    u32 n = __atomic_load_n(&ctx_ptr->code_stop_count, __ATOMIC_ACQUIRE);
+    for (u32 i = 0; i < n && i < CODE_STOPS; i++) {
+        u64 at = __atomic_load_n(&ctx_ptr->code_stop_at[i], __ATOMIC_RELAXED);
+        if ((at & ~0xfffULL) == page)
+            BLD->stop_at[BLD->stops++] = at;
+    }
+}
+static bool stop_in(u64 from, u64 to) { // is there one in [from, to), on the block's page
+    for (u32 i = 0; i < BLD->stops; i++)
+        if (BLD->stop_at[i] >= from && BLD->stop_at[i] < to)
+            return true;
+    return false;
+}
+static bool stop_anywhere_in(u64 from, u64 to) { // the same for another page
+    u32 n = __atomic_load_n(&ctx_ptr->code_stop_count, __ATOMIC_ACQUIRE);
+    for (u32 i = 0; i < n && i < CODE_STOPS; i++) {
+        u64 at = __atomic_load_n(&ctx_ptr->code_stop_at[i], __ATOMIC_RELAXED);
+        if (at >= from && at < to)
+            return true;
+    }
+    return false;
+}
+
 static int flags_needed_at(u64 rip, u64 page, int depth, const Insn *block, int count) {
     int need = 0, written = 0;
     for (int i = 0; i < 16; i++) {
-        if ((rip & ~0xfffULL) != page || ((rip + 15) & ~0xfffULL) != page)
+        if ((rip & ~0xfffULL) != page || ((rip + 15) & ~0xfffULL) != page || stop_in(rip, rip + 1)) // (a debugger wants to see them all)
             return need | (F_ARITH & ~written);
         Insn in;
         flags_decode(rip, &in, block, count);
@@ -797,23 +1141,6 @@ static int flags_needed_at(u64 rip, u64 page, int depth, const Insn *block, int 
 }
 
 // ---- Stubs ----
-typedef struct {
-    u32 *site; // the branch to fix up, or NULL for a plain fall-through stub
-    u64 target;
-    int kind; // SVC_DIRECT, SVC_JCC, SVC_CALL
-    int form; // 0 b.cond/cbz (19-bit), 1 b/bl (26-bit), 2 tbz (unused)
-} Pending;
-static Pending pend[MAX_PENDING];
-static int pend_count;
-
-typedef struct {
-    u32 *site;
-    int target_idx;
-    int form; // 0: 19-bit b.cond/cbz, 1: 26-bit b, 2: 14-bit tbz
-} FwdFix;
-static FwdFix fwd_fix[MAX_FWD_FIX];
-static int fwd_count;
-
 static void add_fwd(u32 *site, int target_idx, int form) {
     if (fwd_count < MAX_FWD_FIX) {
         fwd_fix[fwd_count].site = site;
@@ -859,6 +1186,8 @@ static void tr_x87_call_cb(void *vctx, const Insn *in, int idx) {
 }
 
 void emit_stop(u64 rip, const char *why) {
+    if (BLD->outside) // the reasons are one list for all
+        BLD->gave_up = true;
     compile_inputs_reject(TR_CI_UNSUPPORTED);
     (void)rip;
     u32 idx = stop_reason_count;
@@ -875,12 +1204,17 @@ void emit_stop(u64 rip, const char *why) {
 
 const char *tr_stop_reason(uint32_t index) { return index < stop_reason_count ? stop_reasons[index] : "?"; }
 
+// Code shared by frame leaves its page through lookups only, as the next page is another frame in each address space (see tr_link).
+static inline bool binds(int key, u64 from_page, u64 target) { return !IS_KEY_PFN_USER(key) || (target & ~0xfffULL) == from_page; }
+
 static void add_pending(u32 *site, u64 target, int kind, int form) {
     pend[pend_count].site = site;
     pend[pend_count].target = target;
     pend[pend_count].kind = kind;
     pend[pend_count].form = form;
     pend_count++;
+    if (binds(pend_key, pend_page, target))
+        map_prefetch(pend_key, target); // looked up when the block is done
 }
 bool tr_can_add_pending(void) { return pend_count < MAX_PENDING - 4; }
 void tr_add_pending(u32 *site, u64 target, int kind, int form) { add_pending(site, target, kind, form); }
@@ -891,22 +1225,9 @@ static void stub_lit(u64 target) {
     E((u32)(target >> 32));
 }
 
-#define MAX_L1_MISS 64
-typedef struct {
-    u32 *cbz_rip;
-    u32 *cbz0;
-    u32 *cbz_base;
-    u32 *cbnz_tag;
-    u32 *cbnz_recheck;
-    u32 *br_site;
-    bool is_call;
-    bool is_hash_inline;
-} L1MissSite;
-static L1MissSite l1_miss[MAX_L1_MISS];
-static int l1_miss_count;
-
-// Inline 128K view-hash fast probe matching _stub_lookup (keeps per-site br/blr for Apple indirect BTB
-// and enforces tear-free key->arm->key address-dependent ordering + M3/M4 code_gen ISB check).
+// The first probe of _stub_lookup inline, so that each site keeps a br or blr of its own for the branch predictor. An entry is 16 bytes, aligned, and always written
+// whole, so one ldp reads it whole too (FEAT_LSE2, which every Apple chip with a hypervisor has): no reading the key again after the value. An empty or removed
+// entry holds no address, so the target 0 or 1, which would match its key, goes the slow way by the cbz. Then the code_gen check of _stub_lookup.
 static L1MissSite *emit_inline_hash_probe(bool is_call) {
     _Static_assert(HASH_ENTRIES == (1ULL << 17), "inline hash probe assumes 128K hash table");
     tr_ad_cache_forget();
@@ -914,44 +1235,28 @@ static L1MissSite *emit_inline_hash_probe(bool is_call) {
     m->is_call = is_call;
     m->is_hash_inline = true;
     m->br_site = NULL;
+    m->cbz_rip = NULL;
     m->cbnz_recheck = NULL;
-    m->cbz_rip = tr_cc;
-    cbz(0, 1, S0, 0);                                                   // cbz x16, L_miss (rip==0 must never match empty slot with stale arm)
+    m->cbz_base = NULL;
     bool need_sync = ctx_ptr->vcpu_count > 1;
     if (need_sync)
         ldst(1, 8, S4, (Addr){.base = CTX, .imm = CTX_CODE_SYNCED_OFFSET});
-    logic_sh(1, 2, 0, S1, S0, S0, 1, 16);                               // eor x17, x16, x16, lsr #16
+    E(0x9AC05C00u | (u32)S0 << 16 | 31u << 5 | (u32)S1);                // crc32cx w17, wzr, x16 (view_hash_first)
     bitfield(1, 2, S1, S1, 60, 16);                                     // ubfiz x17, x17, #4, #17 ((h & 0x1FFFF) << 4)
     add_reg(1, 0, 0, S3, R_HASH, S1, 0);                                // add x23, x19, x17
+    E(0xA9400000u | (u32)S2 << 10 | (u32)S3 << 5 | (u32)AD);            // ldp x20, x22, [x23]
+    logic_reg(1, 2, 0, AD, AD, S0);                                     // eor x20, x20, x16
+    m->cbnz_tag = tr_cc;
+    cbz(1, 1, AD, 0);                                                   // cbnz x20, L_miss
+    m->cbz0 = tr_cc;
+    cbz(0, 1, S2, 0);                                                   // cbz x22, L_miss
     if (need_sync) {
-        ldst(1, 8, AD, (Addr){.base = S3, .imm = 0});                   // ldr x20, [x23]
-        logic_reg(1, 2, 0, AD, AD, S0);                                 // eor x20, x20, x16
-        m->cbnz_tag = tr_cc;
-        cbz(1, 1, AD, 0);                                               // cbnz x20, L_miss
-        add_reg(1, 0, 0, S3, S3, AD, 0);                                // add x23, x23, x20 (addr dep key -> arm)
-        ldst(1, 8, S2, (Addr){.base = S3, .imm = 8});                   // ldr x22, [x23, #8]
-        m->cbz0 = tr_cc;
-        cbz(0, 1, S2, 0);                                               // cbz x22, L_miss
-        logic_reg(1, 2, 0, AD, S2, S2);                                 // eor x20, x22, x22 (addr dep arm -> key2)
-        add_reg(1, 0, 0, AD, S3, AD, 0);                                // add x20, x23, x20
-        ldst(1, 8, AD, (Addr){.base = AD, .imm = 0});                   // ldr x20, [x20]
-        logic_reg(1, 2, 0, AD, AD, S0);                                 // eor x20, x20, x16
-        m->cbnz_recheck = tr_cc;
-        cbz(1, 1, AD, 0);                                               // cbnz x20, L_miss
-        logic_reg(1, 2, 0, S3, S2, S2);                                 // address dependency on x22
+        logic_reg(1, 2, 0, S3, S2, S2);                                 // eor x23, x22, x22: code_gen is read after the entry
         add_reg(1, 0, 0, S3, CTX, S3, 0);
         ldst(1, 8, S1, (Addr){.base = S3, .imm = CTX_CODE_GEN_OFFSET});
         logic_reg(1, 2, 0, S3, S4, S1);
         m->cbz_base = tr_cc;
         cbz(1, 1, S3, 0);                                               // cbnz x23, L_miss
-    } else {
-        E(0xA9400000u | (u32)S2 << 10 | (u32)S3 << 5 | (u32)AD);        // ldp x20, x22, [x23]
-        logic_reg(1, 2, 0, S3, AD, S0);                                 // eor x23, x20, x16
-        m->cbnz_tag = tr_cc;
-        cbz(1, 1, S3, 0);                                               // cbnz x23, L_miss
-        m->cbz0 = tr_cc;
-        cbz(0, 1, S2, 0);                                               // cbz x22, L_miss
-        m->cbz_base = NULL;
     }
     return m;
 }
@@ -994,20 +1299,6 @@ static void emit_indirect_tail(void) {
     br(S2);
 }
 
-static const Insn *block_insns;
-static u32 *insn_arm[MAX_INSNS];
-static int insn_total;
-
-typedef struct {
-    u32 *site;
-    int form;
-} PeelFix;
-static bool tr_peel_pass0;
-static u64 tr_peel_loop_rip;
-static int tr_peel_phase_lo;
-static PeelFix peel_fix[16];
-static int peel_fix_count;
-
 static inline bool try_add_peel_fix(u32 *site, u64 target, int form) {
     if (tr_peel_pass0 && target == tr_peel_loop_rip && peel_fix_count < 16) {
         peel_fix[peel_fix_count++] = (PeelFix){site, form};
@@ -1018,7 +1309,7 @@ static inline bool try_add_peel_fix(u32 *site, u64 target, int form) {
 
 // If target is an instruction already emitted in this block phase, returns where.
 static u32 *internal_target(u64 target, int upto) {
-    if (tr_peel_pass0 && target == tr_peel_loop_rip)
+    if ((tr_peel_pass0 && target == tr_peel_loop_rip) || tr_step)
         return NULL;
     for (int i = tr_peel_phase_lo; i <= upto && i < insn_total; i++)
         if (block_insns[i].rip == target)
@@ -1027,7 +1318,7 @@ static u32 *internal_target(u64 target, int upto) {
 }
 
 static int forward_target_idx(u64 target, int from_idx) {
-    for (int i = from_idx + 1; i < insn_total; i++)
+    for (int i = from_idx + 1; i < insn_total && !tr_step; i++)
         if (block_insns[i].rip == target)
             return i;
     return -1;
@@ -1148,6 +1439,12 @@ static void emit_parity_branch_from(int src_r, int cc, u64 target, int idx, cons
     emit_branch_cbz_target(target, idx, nz, 0, S4);
 }
 
+// The end of an instruction that runs by itself and goes on at the address in x16.
+static void emit_stepped(void) {
+    mov_reg(1, S1, XZR);
+    svc(SVC_STEPPED);
+}
+
 static void emit_control(const Insn *in, int idx, int live_after) {
     switch (in->op) {
         case OP_JCC: {
@@ -1266,6 +1563,11 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 E(0xB8000C00u | ((u32)-4 & 0x1ff) << 12 | 4 << 5 | S0);
             else
                 E(0xF8000C00u | ((u32)-8 & 0x1ff) << 12 | 4 << 5 | S0);
+            if (tr_step) {
+                add_pending(tr_cc, in->target, SVC_DIRECT, 1);
+                b_rel(0);
+                break;
+            }
             adr_words(S1, 3);
             E(0xA9800000u | ((u32)-2 & 0x7f) << 15 | S1 << 10 | RS << 5 | S0); // stp x16, x17, [x26, #-16]!
             add_pending(tr_cc, in->target, SVC_CALL, 1);
@@ -1282,6 +1584,10 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 E(0xB8000C00u | ((u32)-4 & 0x1ff) << 12 | 4 << 5 | S1);
             else
                 E(0xF8000C00u | ((u32)-8 & 0x1ff) << 12 | 4 << 5 | S1);
+            if (tr_step) {
+                emit_stepped();
+                break;
+            }
             if (0 && use_native_l1(tr_cpl) && !tr_single_step && l1_miss_count < MAX_L1_MISS) {
                 u32 *adr_site = tr_cc;
                 adr_words(AD, 0);
@@ -1335,22 +1641,34 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 mov_reg(1, S0, in->rm);
             else
                 ldst(1, in->sz, S0, addr_prepare(in, in->sz));
+            if (tr_step) {
+                emit_stepped();
+                break;
+            }
             emit_indirect_tail();
             tr_ad_cache_forget();
             break;
         case OP_RET: {
             // shortcut: post-index leaves esp past 4 GB for a stack at the very top of memory. No XNU process has one, as the commpage sits there
-            if (tr_compat)
+            if (BLD->ret_ahead) // the run before it has moved x4
+                E(0xF8400000u | ((u32)-BLD->ret_ahead & 0x1ff) << 12 | 4 << 5 | S0); // ldr x16, [x4, #-ahead]
+            else if (tr_compat)
                 E(0xB8400400u | 4 << 12 | 4 << 5 | S0); // ldr w16, [x4], #4
             else
                 E(0xF8400400u | 8 << 12 | 4 << 5 | S0); // ldr x16, [x4], #8
-            if (in->imm) {
+            if (BLD->ret_ahead)
+                BLD->ret_ahead = 0;
+            else if (in->imm) {
                 if (in->imm < 4096)
                     add_imm(!tr_compat, 0, 0, 4, 4, (u32)in->imm);
                 else {
                     movimm(S1, (u64)in->imm);
                     add_reg(!tr_compat, 0, 0, 4, 4, S1, 0);
                 }
+            }
+            if (tr_step) {
+                emit_stepped();
+                break;
             }
             u64 ret_va = use_native_l1(tr_cpl)
                              ? STUB(PRIV_VA + OFF_STUBS + STUB_OFF_RET_MISS_L1)
@@ -1382,6 +1700,18 @@ static void fix(u32 *site, int form, u32 *to) {
     else
         *site = (*site & 0xFC000000u) | ((u32)d & 0x3ffffff);
 }
+
+// A way to target by this view's own table: 7 words. Keeps NZCV, and LR, as a call comes here with bl.
+static void emit_lookup_tail(u64 target) {
+    movimm(S0, target);
+    mov_reg(1, S4, LR);
+    bl_rel((int)((i64)(STUB(tr_stub_lookup) - tr_cc_va(tr_cc)) / 4));
+    mov_reg(1, LR, S4);
+    br(S2);
+}
+
+// A stub would ask the host for this same tail when first run.
+static inline bool leaves_shared_page(int key, u64 page, u64 target) { return !binds(key, page, target) && !tr_no_early_tails; }
 
 static u32 *get_or_alloc_island(int bank, HostBlock *to, u64 arm) {
     int slot = bank == 1 ? 1 : 0;
@@ -1416,7 +1746,7 @@ static inline void commit_deopt_slot(bool *active, FlagDeopt *cur, u32 *cnt, u32
     if (hi_word > cur->arm_lo && hi_word <= 65535u &&
         *cnt < 255u && *used < first_part + max_part) {
         cur->arm_hi = (u16)hi_word;
-        flag_deopt[(*used)++] = *cur;
+        BLD->deopt_out[(*used)++] = *cur;
         (*cnt)++;
     }
     *active = false;
@@ -1630,10 +1960,11 @@ static bool insn_may_write_gpr(const Insn *in, int r) {
             return false;
         case OP_RDPID:
             return in->rm == r;
-        case OP_MOV:
         case OP_MOVZX:
         case OP_MOVSX:
         case OP_LEA:
+            return in->reg == r; // always into a register; the decoder sets no to_reg for these
+        case OP_MOV:
         case OP_MOVBE: {
             if (in->op != OP_MOVBE && !in->to_reg) {
                 if (!in->rm_reg)
@@ -1656,8 +1987,8 @@ static bool insn_may_write_gpr(const Insn *in, int r) {
                 return true;
             return false;
         case OP_VEX:
-            // Conservatively check VEX ops that can write a GPR (VPMOVMSKB, PEXTRB/W/D/Q, VMOVD r32, xmm).
-            if (in->sub == 0 && (in->opc == 0xD7 || in->opc == 0x7E || in->opc == 0x50 || in->opc == 0x2C || in->opc == 0x2D))
+            // Conservatively check VEX ops that can write a GPR (VPMOVMSKB, VPEXTRB/W/D/Q, VMOVD r32, xmm).
+            if (in->sub == 0 && (in->opc == 0xD7 || in->opc == 0xC5 || in->opc == 0x7E || in->opc == 0x50 || in->opc == 0x2C || in->opc == 0x2D))
                 return true;
             if (in->sub == 2 && (in->opc == 0x14 || in->opc == 0x15 || in->opc == 0x16 || in->opc == 0x17))
                 return true;
@@ -1847,7 +2178,7 @@ static bool part_full(int part) {
     u32 first_map = part ? (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap) : 0;
     u32 max_blocks = (u32)(part ? BLOCKS_MAX_1 : BLOCKS_MAX);
     u32 max_pcmap = (u32)(part ? PCMAP_ENTRIES_1 : PCMAP_ENTRIES);
-    return (u8 *)cc_cursor[part] - (u8 *)start > (long)(cc_limit[part] - 0x80000) || hblock_count[part] >= max_blocks - 2 ||
+    return (u8 *)cc_cursor[part] - (u8 *)start > (long)(cc_limit[part] - 0x80000) || hblock_count[part] + ret_entries[part] >= max_blocks - 2 - MAX_INSNS ||
            pc_map_used[part] + MAX_INSNS * 4 >= first_map + max_pcmap;
 }
 
@@ -1861,12 +2192,28 @@ static void flush_everything(void) {
 // Blocks often die with nothing wrong with them: a view reused, a mapping rewritten. A block is a function of its x86 address, the bytes translating it read,
 // its CPL and code size, and settings fixed for the run. So if those match it can come back, under the protection a new translation would read them under.
 #define DEAD_SLOTS (1u << 21)
-#define READ_COPY_BYTES (512u << 20) // virtual: touched as used. Past it, blocks just aren't reusable until the next reset
 #define WORD_NOP 0xD503201Fu
 #define WORD_DEAD (0xD4000001u | SVC_DEAD << 5)
 static u32 *dead_slots; // by key and rip: a block index + 1, the last to die there. A lost entry only means translating again
-static u8 *read_copies;
-static u32 read_copied[2] = {1, READ_COPY_BYTES / 2};
+static u64 read_key[4096 / 8]; // random, so no guest can choose bytes that agree with others
+
+// Stands for the bytes themselves, which took more memory than the cache could spare: the NH hash, on which two different runs of one length agree
+// at most once in 2^64 keys, whatever they are.
+static __uint128_t read_sum(const u8 *p, u32 n) {
+    __uint128_t sum = 0;
+    const u64 *k = read_key;
+    for (; n >= 16; n -= 16, p += 16, k += 2) {
+        u64 w[2];
+        memcpy(w, p, 16);
+        sum += (__uint128_t)(w[0] + k[0]) * (w[1] + k[1]);
+    }
+    if (n) {
+        u64 w[2] = {0};
+        memcpy(w, p, n);
+        sum += (__uint128_t)(w[0] + k[0]) * (w[1] + k[1]);
+    }
+    return sum;
+}
 
 static inline u32 dead_slot(u32 key, u64 rip) { return (u32)((rip * 0x9E3779B97F4A7C15ULL + key) >> 40) & (DEAD_SLOTS - 1); }
 
@@ -1879,12 +2226,12 @@ static void flush_dead_slots(bool everything) {
     // HostBlocks and saved bytes; P1 indices will be recycled. Keep only existing
     // allocated P0 hints, without repopulating candidates lost to a collision.
     // Reuse still applies every original key/frame/byte/permission/entry guard.
-    u32 shared_count = hblock_count[0];
+    u32 shared_count = hblock_count[0], ret_first = BLOCKS_MAX - ret_entries[0];
     for (u32 slot = 0; slot < DEAD_SLOTS; slot++) {
         u32 hint = dead_slots[slot];
         if (!hint)
             continue;
-        if (!everything && hint <= shared_count && hint <= BLOCKS_MAX) {
+        if (!everything && (hint <= shared_count || hint > ret_first) && hint <= BLOCKS_MAX) {
             stats.shared_dead_retained_hints++;
         } else {
             dead_slots[slot] = 0;
@@ -1893,16 +2240,29 @@ static void flush_dead_slots(bool everything) {
     }
 }
 
-static void remember_reads(HostBlock *hb, u64 rip) {
+// What the block being built has read of its page, and the sum of that. It is the sum of the copy the block was built from, not of the page itself: a store by
+// another vCPU or a device since then will kill this block, but it could come back for the new bytes if it were remembered by them.
+static void sum_reads(u64 frame, u64 rip) {
+    fetch_span();
     u64 page_end = (rip & ~0xfffULL) + 4096, lo = fetch_lo, hi = fetch_hi < page_end ? fetch_hi : page_end;
-    u32 end = cur_part ? READ_COPY_BYTES : READ_COPY_BYTES / 2;
-    if (cfg.no_reuse || hb->frame[1] != ~0ULL || hb->frame[0] >= cfg.ram_size || read_copied[cur_part] + (hi - lo) > end)
+    BLD->read_bytes = 0;
+    if (cfg.no_reuse || frame >= cfg.ram_size)
         return;
-    memcpy(read_copies + read_copied[cur_part], ram_at(hb->frame[0] + (lo & 0xfff)), hi - lo);
-    hb->read_copy = read_copied[cur_part];
-    hb->read_off = (u16)(lo & 0xfff);
-    hb->read_bytes = (u16)(hi - lo);
-    read_copied[cur_part] += (u32)(hi - lo);
+    BLD->read_off = (u16)(lo & 0xfff);
+    BLD->read_bytes = (u16)(hi - lo);
+    if (tr_near.from)
+        for (u32 at = BLD->read_off & ~63u; at < (u32)BLD->read_off + BLD->read_bytes; at += 64)
+            tr_near_copy(at, 1);
+    __uint128_t sum = read_sum((tr_near.from ? tr_near.at : ram_at(frame)) + BLD->read_off, BLD->read_bytes);
+    memcpy(BLD->read_sum, &sum, sizeof sum);
+}
+
+static void remember_reads(HostBlock *hb) {
+    if (hb->frame[1] != ~0ULL)
+        return;
+    memcpy(hb->read_sum, BLD->read_sum, sizeof hb->read_sum);
+    hb->read_off = BLD->read_off;
+    hb->read_bytes = BLD->read_bytes;
 }
 
 static inline bool reuse_rejected(u32 reason) {
@@ -1934,7 +2294,8 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
         return reuse_rejected(TR_REUSE_FRAME);
     if (ctx_ptr->vcpu_count > 1 && hb->first_word != WORD_NOP) // only a nop can come back under a peer running it
         return reuse_rejected(TR_REUSE_SMP_ENTRY);
-    if (memcmp(ram_at(new_frame + hb->read_off), read_copies + hb->read_copy, hb->read_bytes))
+    __uint128_t sum = read_sum(ram_at(new_frame + hb->read_off), hb->read_bytes);
+    if (memcmp(hb->read_sum, &sum, sizeof sum))
         return reuse_rejected(TR_REUSE_BYTES);
     u32 *entry = cc_base + hb->entry_word, dead = WORD_DEAD;
     if (!__atomic_compare_exchange_n(entry, &dead, hb->first_word, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
@@ -2011,7 +2372,141 @@ static void link_block(u32 idx) {
     hb->on_frame = hb->on_page = hb->on_view = true;
 }
 
+// ---- Return points ----
+// A call can change anything, so the code after one starts from nothing the code before it knew: a block can be entered there as well as at its start. The
+// matching ret goes there by the return stack. Any other way in (the stack lost its entry as another thread ran, an iret) used to get a copy of the rest of
+// the block. Now it gets a row of its own for the same code, which every kill of the block's page finds, and a nop holds the word a kill overwrites.
+static u32 *ret_point(u32 key, int cpl, u64 rip, HostBlock **in) {
+    if (tr_no_ret_points)
+        return NULL;
+    u32 at = map_find_ret((int)key, rip);
+    if (!at)
+        return NULL;
+    int part = KEY_PART(key);
+    HostBlock *of = *in = &hblocks[at - 1];
+    if (of->dead || of->view != key || of->cpl != cpl || of->compat != tr_compat || of->avx != tr_has_avx || rip <= of->rip || rip - of->rip >= 8192)
+        return NULL;
+    const BlockEntry *be = &block_table[part ? BLOCK_TABLE_PART2 + (at - 1 - BLOCK_BASE(1)) : at - 1];
+    u32 rows = be->map_count;
+    const PcMap *row = pc_map + be->map_off, *end = row + (rows < OWN_MAP ? rows : 0);
+    u32 *entry = 0;
+    for (; row < end; row++) { // where a call comes back to this address
+        entry = cc_base + of->entry_word + row->arm_word;
+        if ((row->rip_off & PCMAP_RIP_OFF) == rip - of->rip && row->arm_word && ((entry[-1] & 0xFC000000u) == 0x94000000u || (entry[-1] & 0xFFFFFC1Fu) == 0xD63F0000u))
+            break;
+    }
+    if (row >= end)
+        return NULL;
+    u64 gpa;
+    if (*entry != WORD_NOP || !fetch_walk(rip, &gpa) || (gpa & ~0xfffULL) != of->frame[(rip ^ of->rip) >> 12 != 0])
+        return NULL;
+    return entry;
+}
+
+static bool enter_ret_point(u32 key, int cpl, u64 rip, TrResult *res) {
+    HostBlock *of;
+    u32 *entry = ret_point(key, cpl, rip, &of);
+    if (!entry)
+        return false;
+    int part = KEY_PART(key);
+    u32 idx = (u32)(part ? BLOCKS_MAX + BLOCKS_MAX_1 : BLOCKS_MAX) - 1 - ret_entries[part]++;
+    HostBlock *hb = &hblocks[idx];
+    *hb = *of;
+    hb->rip = rip;
+    hb->entry_word = (u32)(entry - cc_base);
+    hb->first_word = WORD_NOP;
+    hb->in_shared_hash = false;
+    hb->on_frame = hb->on_page = hb->on_view = hb->registered = true;
+    hb->island_word[0] = hb->island_word[1] = 0;
+    link_block(idx);
+    map_insert((int)key, rip, idx + 1);
+    last_tr_block = hb;
+    res->arm = tr_cc_va(entry);
+    res->frames[0] = hb->frame[0];
+    res->frames[1] = hb->frame[1];
+    res->page1 = hb->frame[1] != ~0ULL ? hb->page1 : 0;
+    res->key = (int)key;
+    stats.ret_entries++;
+    return true;
+}
+
+static bool has_entry(u32 key, int cpl, u64 rip) {
+    TrResult unused = {0};
+    HostBlock *of;
+    u32 it = tr_no_ret_points ? 0 : map_find((int)key, rip);
+    if (it)
+        return !hblocks[it - 1].dead && hblocks[it - 1].avx == tr_has_avx;
+    return BLD->outside ? ret_point(key, cpl, rip, &of) != NULL : enter_ret_point(key, cpl, rip, &unused);
+}
+
+// ---- Building outside the lock ----
+// Making a block takes several microseconds, publishing it one or two. So a vCPU builds in its own memory while others do the same, from a copy of the code it
+// reads, and takes the translator lock when done. Then it looks again at everything the block depends on: if building it now would give the same block, it is as if
+// that had happened, at once, with the lock held. If not it is built again that way. What else it asked of the shared tables was where to stop, for which any
+// answer is right.
+static TrResult leave_it(void) {
+    BLD->gave_up = true;
+    BLD->outside = BLD->own = false;
+    fetch_cache_reset();
+    return (TrResult){0};
+}
+
+// Is there reason to think that a new block is what this request takes? Everything else is quick, and needs the lock.
+static bool wants_new_block(int view, u64 cr3, int cpl, u64 rip, int *key) {
+    u64 gpa, frame;
+    if (cfg.profile_compile_inputs || cfg.profile_invalidations || (rip & 0xfffULL) > 4096 - 15)
+        return false;
+    *key = block_key(view, cr3, cpl, rip, false);
+    if (BLD->gave_up || (tr_compat && tr_x87_resident && !(*key & KEY_DOMAIN)) || map_find(*key, rip))
+        return false;
+    walk_cr3 = cr3;
+    walk_cpl = cpl;
+    if (!fetch_walk(rip, &gpa) || frame_unprotected(rip, &frame) || (IS_KEY_PFN_USER(*key) && gpa >> 12 != (u64)(*key & 0x00FFFFFF)))
+        return false;
+    u32 it = cfg.no_reuse ? 0 : __atomic_load_n(&dead_slots[dead_slot((u32)*key, rip)], __ATOMIC_RELAXED);
+    if (it && hblocks[it - 1].dead && hblocks[it - 1].rip == rip && hblocks[it - 1].view == (u32)*key)
+        return false;
+    HostBlock *of;
+    return !ret_point((u32)*key, cpl, rip, &of);
+}
+
+// With the lock now held: would building the block again give the same one? A page marked as holding code can only change by a store that waits for this lock
+// and then kills what was read from it, so its bytes are compared after the mark was seen, and stay as they are until the block is there to be killed.
+static bool still_true(int key, int view, u64 cr3, int cpl, u64 rip, u64 frame, u64 have) {
+    u64 gpa, open;
+    fetch_cache_reset();
+    if (tr_needs_flush() || block_key(view, cr3, cpl, rip, false) != key || map_find(key, rip) || __atomic_load_n(&ctx_ptr->code_stop_gen, __ATOMIC_ACQUIRE) != BLD->stop_gen)
+        return false;
+    walk_cr3 = cr3;
+    walk_cpl = cpl;
+    if (!fetch_walk(rip, &gpa) || (gpa & ~0xfffULL) != frame || frame_unprotected(rip, &open))
+        return false;
+    const u8 *page = ram_at(frame);
+    for (; have; have &= have - 1) {
+        u32 at = (u32)__builtin_ctzll(have) * 64;
+        if (memcmp(page + at, BLD->own_page + at, 64))
+            return false;
+    }
+    return true;
+}
+
+// Moves the block to its place in the code cache, and sets its branches to the stubs as they must be from there.
+static u32 *move_in(const u32 *start) {
+    cc_skip_stubs(cur_part);
+    u32 *to = cc_cursor[cur_part];
+    if (BLD->aligned)
+        to += ((u32)(start - BLD->own_code) - (u32)(to - cc_base)) & 3;
+    memcpy(to, start, (size_t)((const u8 *)tr_cc - (const u8 *)start));
+    for (u32 i = 0; i < BLD->own_calls_count; i++) {
+        u32 *at = to + (BLD->own_calls[i] - start), was = cc_word(BLD->own_calls[i]), now = (u32)(at - cc_base);
+        i64 stubs = ((i64)bank_stubs_off(bank_of(now)) - (i64)bank_stubs_off(bank_of(was))) / 4; // each bank has stubs of its own
+        *at = (*at & 0xFC000000u) | (((*at & 0x3ffffffu) + (u32)(stubs + (i64)was - (i64)now)) & 0x3ffffffu);
+    }
+    return to;
+}
+
 static bool tr_timing;
+static bool tr_count_again; // for stats.again_live and again_dead: looks at up to 64 other blocks for each new one, with the translator lock held
 void tr_set_timing(bool on) { tr_timing = on; }
 
 static inline void tr_track_clear_cdq_if(int r) {
@@ -2037,6 +2532,22 @@ static inline void tr_track_clobber(int r) {
     tr_zext16_mask &= bit;
     tr_track_clear_cdq_if(r);
 }
+
+// Only the low byte, the second byte or the low half of a register was written: the zeros above it are still there.
+static inline void tr_track_part(const Insn *in, int r, bool high) {
+    tr_const_gpr_mask &= ~(1u << r);
+    if (high || in->sz == 2)
+        tr_zext8_mask &= ~(1u << r);
+    tr_track_clear_cdq_if(r);
+}
+// A new value for a register, with zeros from bit 8 or bit 16 up.
+static inline void tr_track_zeros(int r, bool from8, bool from16) {
+    tr_track_clobber(r);
+    tr_zext8_mask |= (u32)from8 << r;
+    tr_zext16_mask |= (u32)(from8 || from16) << r;
+}
+static inline bool zeros8(int r) { return tr_zext8_mask >> r & 1u; }
+static inline bool zeros16(int r) { return tr_zext16_mask >> r & 1u; }
 
 static inline void tr_track_set_const(int r, u64 v) {
     tr_const_gpr[r] = v;
@@ -2202,7 +2713,10 @@ static void tr_track_update(const Insn *in) {
                     }
                 }
             }
-            tr_track_clobber(hi ? (rd - 4) : rd);
+            if (in->sz < 4)
+                tr_track_part(in, hi ? rd - 4 : rd, hi);
+            else
+                tr_track_clobber(rd);
             return;
         }
         case OP_MOVZX: {
@@ -2242,7 +2756,10 @@ static void tr_track_update(const Insn *in) {
                     return;
                 }
             }
-            tr_track_clobber(rd);
+            if (in->sz < 4)
+                tr_track_part(in, rd, false);
+            else
+                tr_track_clobber(rd);
             return;
         }
         case OP_ALU: {
@@ -2290,15 +2807,69 @@ static void tr_track_update(const Insn *in) {
                     }
                 }
             }
-            tr_track_clobber(hi ? (rd - 4) : rd);
+            if (in->sz < 4) {
+                tr_track_part(in, hi ? rd - 4 : rd, hi);
+                return;
+            }
+            if (in->sub == ALU_AND || in->sub == ALU_OR || in->sub == ALU_XOR) {
+                u64 m = in->sz == 8 ? (u64)in->imm : (u32)in->imm;
+                int from = in->to_reg ? in->rm : in->reg; // (of two registers)
+                bool reg = !in->has_imm && in->rm_reg;
+                bool o8 = in->has_imm ? m <= 0xFF : reg && zeros8(from), o16 = in->has_imm ? m <= 0xFFFF : reg && zeros16(from);
+                if (in->sub == ALU_AND)
+                    tr_track_zeros(rd, o8 || zeros8(rd), o16 || zeros16(rd));
+                else
+                    tr_track_zeros(rd, o8 && zeros8(rd), o16 && zeros16(rd));
+                return;
+            }
+            tr_track_clobber(rd);
             return;
         }
         case OP_INCDEC:
         case OP_NEG:
         case OP_NOT:
         case OP_SHIFT:
+            if (!in->rm_reg)
+                return;
+            if (in->sz < 4)
+                tr_track_part(in, in->high_rm ? in->rm - 4 : in->rm, in->high_rm);
+            else if (in->op == OP_SHIFT && in->sub == SH_SHR) {
+                int left = in->has_imm ? in->sz * 8 - (int)(in->imm & (in->sz == 8 ? 63 : 31)) : 64; // bits that can be set afterwards
+                tr_track_zeros(in->rm, left <= 8 || zeros8(in->rm), left <= 16 || zeros16(in->rm));
+            } else
+                tr_track_clobber(in->rm);
+            return;
+        case OP_SETCC:
+            tr_ad_cache_forget();
             if (in->rm_reg)
-                tr_track_clobber(in->high_rm ? (in->rm - 4) : in->rm);
+                tr_track_part(in, in->high_rm ? in->rm - 4 : in->rm, in->high_rm);
+            return;
+        case OP_CMOV:
+            tr_ad_cache_forget();
+            if (in->sz < 4)
+                tr_track_part(in, in->reg, false);
+            else
+                tr_track_zeros(in->reg, in->rm_reg && zeros8(in->reg) && zeros8(in->rm), in->rm_reg && zeros16(in->reg) && zeros16(in->rm));
+            return;
+        case OP_IMUL:
+            tr_ad_cache_forget();
+            tr_track_clobber(in->reg);
+            return;
+        case OP_BSWAP:
+            tr_ad_cache_forget();
+            tr_track_clobber(in->rm);
+            return;
+        case OP_BT:
+            tr_ad_cache_forget();
+            if (in->sub && in->rm_reg)
+                tr_track_clobber(in->rm);
+            return;
+        case OP_CBW:
+            tr_ad_cache_forget();
+            if (in->sz < 4)
+                tr_track_part(in, 0, false);
+            else
+                tr_track_clobber(0);
             return;
         case OP_RDPID:
             tr_track_clobber(in->rm);
@@ -2386,17 +2957,6 @@ static int stack_run_len(const Insn *list, int n) {
     }
     return pushes >= 4 ? last_push : 0; // avoid 5x expansion on short 2-3 reg sequences
 }
-
-// The fast path for a run of len instructions, then a branch to the ordinary code (or straight fall-through when ool).
-typedef struct {
-    u32 *branch_site;
-    u32 *resume_at;
-    int start_idx;
-    int len;
-    bool is_tbz;
-} StackRunSlow;
-static StackRunSlow stack_runs[16];
-static int stack_run_count;
 
 static u32 *emit_stack_run(const Insn *list, int len, bool ool, bool use_tbz, u32 **branch_out) {
     bool pop = list[0].op == OP_POP;
@@ -2491,6 +3051,164 @@ static u32 *emit_stack_run(const Insn *list, int len, bool ool, bool use_tbz, u3
     return done;
 }
 
+// ---- One stack update for a run of pushes or pops (64-bit code) ----
+// x86 moves rsp at every push, pop, call, ret, sub rsp and add rsp: eight times for a small function that saves three registers. Each of these waits for the one before,
+// and code that does little else runs at the speed of that chain. Here a run of them moves x4 once: a run that goes down at its last instruction, one that goes up at its
+// first. The loads and stores in between use distances from x4.
+// If one of those faults, x86 wants rsp as it was before that instruction. Its line in the map says so (PCMAP_RSP), and the monitor works rsp out from the access itself: a
+// pop reads at rsp, a push writes 8 below it (x86_here). Nothing is delivered at a boundary inside a run: an interrupt waits for its end, as it does for that of an
+// instruction. So no check for a page boundary is needed, nor the second copy of the code that emit_stack_run makes for it.
+enum { MOVE_NONE, MOVE_MEM, MOVE_ADJUST, MOVE_COPY, MOVE_RET };
+#define MOVES_MAX 24
+typedef struct {
+    u8 kind[MOVES_MAX];
+    i32 at[MOVES_MAX]; // rsp before each, counted from where the run begins
+    i32 total;
+    int len; // without a ret at the end, which emit_control makes
+    bool up, to_ret;
+} StackMoves;
+
+static int stack_move_kind(const Insn *in, i64 *by) {
+    *by = 0;
+    if (run_push(in) || (in->op == OP_PUSH && in->has_imm && !in->sub && in->sz == 8)) {
+        *by = -8;
+        return MOVE_MEM;
+    }
+    if (run_pop(in)) {
+        *by = 8;
+        return MOVE_MEM;
+    }
+    if (run_rsp_copy(in))
+        return MOVE_COPY;
+    if (in->op == OP_ALU && (in->sub == ALU_ADD || in->sub == ALU_SUB) && in->rm_reg && in->rm == 4 && in->has_imm && in->sz == 8 && !in->lock) {
+        *by = in->sub == ALU_ADD ? (i64)in->imm : -(i64)in->imm;
+        return *by && *by >= -0xFFF000 && *by <= 0xFFF000 ? MOVE_ADJUST : MOVE_NONE;
+    }
+    if (in->op == OP_RET) {
+        *by = 8 + (i64)in->imm;
+        return MOVE_RET;
+    }
+    return MOVE_NONE;
+}
+
+static bool stack_moves(const Insn *list, int n, const bool *target, const u8 *live, StackMoves *m) {
+    i64 at = 0, first = 0;
+    int updates = 0;
+    m->len = 0;
+    for (int k = 0; k < n && k < MOVES_MAX; k++) {
+        i64 by;
+        int kind = stack_move_kind(&list[k], &by);
+        if (kind == MOVE_NONE || (k && (target[k] || list[k].rip != list[k - 1].next)))
+            break;
+        if (!k) {
+            if (kind == MOVE_COPY || kind == MOVE_RET)
+                break;
+            first = by;
+            m->up = by > 0;
+        } else if (by && (by > 0) != m->up)
+            break;
+        // Flags somebody may read are only made for an add that begins a run: from x4 as it was, beside the update.
+        if (kind == MOVE_ADJUST && live[k] && (k || !m->up || list[k].sub != ALU_ADD || by > 4095))
+            break;
+        i64 to = at + by;
+        if (m->up) {
+            if (k && to - first > 256) // the access right after the first would be out of reach
+                break;
+            if (list[0].op == OP_POP && to > 255)
+                break;
+        } else if (to < (kind == MOVE_MEM ? -256 : kind == MOVE_COPY ? -4095 : -0xFFFFFF))
+            break;
+        m->kind[k] = (u8)kind;
+        m->at[k] = (i32)at;
+        at = to;
+        if (by) {
+            updates++;
+            m->len = k + 1;
+            m->total = (i32)at;
+        }
+        if (kind == MOVE_RET)
+            break;
+    }
+    m->to_ret = m->len && m->kind[m->len - 1] == MOVE_RET;
+    if (m->to_ret)
+        m->len--;
+    return updates >= 2;
+}
+
+static void move_x4(i32 by) {
+    u32 n = (u32)(by < 0 ? -by : by);
+    if (n >> 12)
+        add_imm_sh(1, by < 0, 0, 4, 4, n >> 12, 1);
+    if (n & 0xfff)
+        add_imm(1, by < 0, 0, 4, 4, n & 0xfff);
+}
+
+static void emit_stack_move(const Insn *in, const StackMoves *m, int k, int live) {
+    bool last = k + 1 == m->len && !m->to_ret;
+    i32 d = m->at[k] - (m->up && k ? m->total : 0); // x86's rsp is x4 + d
+    switch (m->kind[k]) {
+        case MOVE_MEM: {
+            u32 v = in->rm, op;
+            if (in->op == OP_PUSH) {
+                if (in->has_imm) {
+                    v = in->imm ? S0 : XZR;
+                    if (in->imm)
+                        movimm(S0, (u64)in->imm);
+                }
+                op = 0xF8000000u | (last ? 0xC00u : 0u); // str x, [x4, #d - 8], and the last one moves x4 there
+                d -= 8;
+            } else if (k)
+                op = 0xF8400000u; // ldr x, [x4, #d]
+            else {
+                op = 0xF8400400u; // ldr x, [x4], #total
+                d = m->total;
+            }
+            E(op | ((u32)d & 0x1ff) << 12 | 4u << 5 | v);
+            break;
+        }
+        case MOVE_ADJUST:
+            if (!k && live) {
+                u32 imm = (u32)in->imm, enc = 0;
+                if (live & F_A) { // bit 4 of R_AF ^ R_PF, see emit_alu
+                    if (imm & 0x10) {
+                        logimm(0x10, 1, &enc);
+                        E(0xD2000000u | enc | 4u << 5 | R_AF);
+                    } else
+                        mov_reg(1, R_AF, 4);
+                }
+                if (live & (F_NZCV | F_P | F_A))
+                    add_imm(1, 0, (live & F_NZCV) != 0, live & (F_P | F_A) ? R_PF : XZR, 4, imm);
+                if (live & F_C)
+                    cfinv();
+            }
+            if (m->up ? !k : last)
+                move_x4(m->total);
+            break;
+        case MOVE_COPY: {
+            int rd = in->to_reg ? in->reg : in->rm;
+            if (d)
+                add_imm(1, d < 0, 0, rd, 4, (u32)(d < 0 ? -d : d));
+            else
+                mov_reg(1, rd, 4);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+// For a write to CR3 or CR4 that needs nothing from the monitor. It flushes the TLB all the same: if code has died or moved since this vCPU's last flush, its return addresses may still lead there, and it has
+// to go there. See flushed in monitor.c. Returns the branch for that. Uses S0 and S1.
+static u32 *emit_code_moved(void) {
+    movimm(S1, PRIV_VA + OFF_CTX + __builtin_offsetof(EngineCtx, code_moves));
+    ldst(1, 4, S1, (Addr){.base = S1});
+    ldst(1, 4, S0, (Addr){.base = CTX, .imm = __builtin_offsetof(EngineCtx, moves_seen)});
+    logic_reg(0, 2, 0, S1, S1, S0);
+    u32 *moved = tr_cc;
+    cbz(1, 0, S1, 0); // cbnz
+    return moved;
+}
+
 static bool is_monitor_or_stop_op(u8 op) {
     switch (op) {
         case OP_BAD: case OP_UD:
@@ -2514,6 +3232,12 @@ static inline bool is_uncond_term_op(u8 op) {
 }
 
 static int idx_of_rip(const Insn *list, int count, u64 target) {
+    if (BLD->mixed) {
+        for (int i = 0; i < count; i++)
+            if (list[i].rip == target)
+                return i;
+        return -1;
+    }
     int lo = 0, hi = count;
     while (lo < hi) {
         int mid = lo + (hi - lo) / 2;
@@ -2525,21 +3249,29 @@ static int idx_of_rip(const Insn *list, int count, u64 target) {
     return (lo < count && list[lo].rip == target) ? lo : -1;
 }
 
-static int linear_find_rip(const Insn *list, int count, u64 target) {
-    for (int i = 0; i < count; i++)
-        if (list[i].rip == target)
-            return i;
-    return -1;
+// The bytes of the block's page its instructions start on and cover. An instruction running on into the next page is covered to the end of this one.
+typedef struct {
+    u64 starts[64], covers[64];
+} PageBits;
+static void page_bits_add(PageBits *b, const Insn *in, u64 page) {
+    u32 at = (u32)(in->rip - page), end = (u32)(in->next - page), len = (end < 4096 ? end : 4096) - at, w = at >> 6;
+    b->starts[w] |= 1ULL << (at & 63);
+    u64 run = (1ULL << len) - 1; // 15 at most
+    b->covers[w] |= run << (at & 63);
+    if ((at & 63) + len > 64)
+        b->covers[w + 1] |= run >> (64 - (at & 63));
 }
-
-static bool overlaps_any(const Insn *list, int count, u64 start_rip, u64 end_rip) {
-    for (int i = 0; i < count; i++)
-        if (!(end_rip <= list[i].rip || start_rip >= list[i].next))
-            return true;
-    return false;
+static bool page_bits_start(const PageBits *b, u64 off) { return off < 4096 && (b->starts[off >> 6] >> (off & 63) & 1); }
+static bool page_bits_overlap(const PageBits *b, u32 at, u32 end) {
+    u32 len = (end < 4096 ? end : 4096) - at, w = at >> 6;
+    u64 run = (1ULL << len) - 1;
+    if (b->covers[w] & run << (at & 63))
+        return true;
+    return (at & 63) + len > 64 && (b->covers[w + 1] & run >> (64 - (at & 63)));
 }
 
 static int est_insn_words(const Insn *in) {
+    if (in->op == OP_BMI && (in->sub == BMI_PEXT || in->sub == BMI_PDEP)) return 60;
     if (in->op == OP_VEX || in->op == OP_BMI) return 24;
     if (in->op == OP_SSE || in->op == OP_X87 || in->op == OP_STRING) return 16;
     return 4;
@@ -2548,123 +3280,113 @@ static int est_insn_words(const Insn *in) {
 // Forward-DAG expansion: pulls short forward JCC/JMP arms on the same page into
 // this superblock so diamond branches stay internal AArch64 branches with zero SVC_JCC exits.
 #define MAX_DAG_BLOCKS 12
-static void expand_forward_dag(Insn *list, int *count_p, int key, u64 entry_rip, u64 page) {
-    if (tr_no_fwd_dag || (!tr_compat && tr_cpl != 3))
+static void expand_forward_dag(Insn *list, int *count_p, int key, u64 entry_rip, u64 page, u64 stopped_at) {
+    if (tr_no_fwd_dag || (!tr_compat && tr_cpl != 3 && tr_no_fwd_kernel))
         return;
     int count = *count_p;
-    bool has_outer_backedge = false;
-    for (int i = 0; i < count; i++) {
-        u8 op = list[i].op;
-        if ((op == OP_JCC || op == OP_JRCXZ || op == OP_JMP) && list[i].target == entry_rip) {
-            has_outer_backedge = true;
-            break;
-        }
-    }
     int max_dag_blocks = tr_cpl == 0 ? 4 : (tr_compat ? MAX_DAG_BLOCKS : 6);
     int max_dag_insns = tr_cpl == 0 ? 96 : (tr_compat ? 256 : 128);
     u64 max_dag_span = tr_cpl == 0 ? 384 : (tr_compat ? 1024 : 512);
     int max_est_words = tr_cpl == 0 ? 1200 : (tr_compat ? 2600 : 1600);
     if (count <= 0 || count >= max_dag_insns)
         return;
+    bool has_outer_backedge = false, has_arm = false;
     int est_words = 0;
-    u64 max_end = entry_rip;
-    for (int i = 0; i < count; i++) {
-        if (is_monitor_or_stop_op(list[i].op) || list[i].op == OP_POPF)
-            return;
-        est_words += est_insn_words(&list[i]);
-        if (list[i].next > max_end)
-            max_end = list[i].next;
-    }
-    if (est_words >= max_est_words)
-        return;
-
-    u64 loop_end = has_outer_backedge ? list[count - 1].next : ~0ULL;
-    u64 q[MAX_DAG_BLOCKS * 2];
-    int qh = 0, qt = 0;
     for (int i = 0; i < count; i++) {
         u8 op = list[i].op;
-        if (op != OP_JCC && op != OP_JRCXZ && op != OP_JMP)
-            continue;
-        u64 t = list[i].target;
-        if (t <= list[i].rip || t < entry_rip || t >= entry_rip + max_dag_span || t >= loop_end)
-            continue;
-        if ((t & ~0xfffULL) != page || (t & 0xfffULL) > 4096 - 16)
-            continue;
-        if (t < max_end && linear_find_rip(list, count, t) >= 0)
-            continue;
-        bool dup = false;
-        for (int k = 0; k < qt; k++)
-            if (q[k] == t) { dup = true; break; }
-        if (!dup && qt < MAX_DAG_BLOCKS * 2)
-            q[qt++] = t;
-    }
-
-    int blocks_added = 0;
-    Insn tmp[MAX_INSNS];
-    while (qh < qt && blocks_added < max_dag_blocks && count < max_dag_insns && est_words < max_est_words) {
-        u64 t = q[qh++];
-        if (t < max_end && linear_find_rip(list, count, t) >= 0)
-            continue;
-        u32 hit = map_find(key, t);
-        if (hit && !hblocks[hit - 1].dead)
-            continue;
-        int tc = 0, test_w = 0;
-        u64 spc = t;
-        bool ok = true;
-        while (count + tc < max_dag_insns && est_words + test_w < max_est_words) {
-            if (spc < max_end && linear_find_rip(list, count, spc) >= 0)
-                break;
-            if ((spc & ~0xfffULL) != page || (spc & 0xfffULL) > 4096 - 15) {
-                ok = false;
-                break;
-            }
-            x86_decode(spc, &tmp[tc]);
-            Insn *in = &tmp[tc];
-            if (in->next > page + 4096 || in->next <= in->rip ||
-                is_monitor_or_stop_op(in->op) || in->op == OP_POPF) {
-                ok = false;
-                break;
-            }
-            if (in->rip < max_end && overlaps_any(list, count, in->rip, in->next)) {
-                ok = false;
-                break;
-            }
-            test_w += est_insn_words(in);
-            spc = in->next;
-            tc++;
-            if (insn_is_terminator(in))
-                break;
+        if (is_monitor_or_stop_op(op) || op == OP_POPF)
+            return;
+        if (op == OP_JCC || op == OP_JRCXZ || op == OP_JMP) {
+            has_outer_backedge |= list[i].target == entry_rip;
+            has_arm |= list[i].target > list[i].rip;
         }
-        if (!ok || tc == 0)
-            continue;
-        memcpy(&list[count], tmp, (size_t)tc * sizeof(Insn));
-        int base = count;
-        count += tc;
-        est_words += test_w;
-        blocks_added++;
-        if (tmp[tc - 1].next > max_end)
-            max_end = tmp[tc - 1].next;
+        est_words += est_insn_words(&list[i]);
+    }
+    if (!has_arm || est_words >= max_est_words)
+        return;
+
+    PageBits have;
+    bool have_ready = false;
+    u64 loop_end = has_outer_backedge ? list[count - 1].next : ~0ULL;
+    u64 q[MAX_DAG_BLOCKS * 2];
+    int qh = 0, qt = 0, blocks_added = 0, base = 0;
+    for (;;) {
+        // The arms the newest instructions branch to.
         for (int i = base; i < count; i++) {
             u8 op = list[i].op;
             if (op != OP_JCC && op != OP_JRCXZ && op != OP_JMP)
                 continue;
-            u64 cand = list[i].target;
-            if (cand <= list[i].rip || cand < entry_rip || cand >= entry_rip + max_dag_span || cand >= loop_end)
+            u64 t = list[i].target;
+            if (t <= list[i].rip || t < entry_rip || t >= entry_rip + max_dag_span || t >= loop_end)
                 continue;
-            if ((cand & ~0xfffULL) != page || (cand & 0xfffULL) > 4096 - 16)
+            if ((t & ~0xfffULL) != page || (t & 0xfffULL) > 4096 - 16)
                 continue;
-            if (cand < max_end && linear_find_rip(list, count, cand) >= 0)
+            if (!have_ready) {
+                memset(&have, 0, sizeof have);
+                for (int k = 0; k < count; k++)
+                    page_bits_add(&have, &list[k], page);
+                have_ready = true;
+            }
+            if (page_bits_start(&have, t - page))
                 continue;
             bool dup = false;
             for (int k = 0; k < qt; k++)
-                if (q[k] == cand) { dup = true; break; }
+                if (q[k] == t) { dup = true; break; }
             if (!dup && qt < MAX_DAG_BLOCKS * 2)
-                q[qt++] = cand;
+                q[qt++] = t;
         }
+        base = count;
+        // The next arm that fits.
+        while (qh < qt && blocks_added < max_dag_blocks && count < max_dag_insns && est_words < max_est_words) {
+            u64 t = q[qh++];
+            if (page_bits_start(&have, t - page))
+                continue;
+            if (t == stopped_at) // exists too, though not in the map yet if the lock isn't held
+                continue;
+            u32 hit = map_find(key, t);
+            if (hit && !hblocks[hit - 1].dead)
+                continue;
+            int tc = 0, test_w = 0;
+            u64 spc = t;
+            bool ok = true;
+            while (count + tc < max_dag_insns && est_words + test_w < max_est_words) {
+                if (page_bits_start(&have, spc - page))
+                    break;
+                if ((spc & ~0xfffULL) != page || (spc & 0xfffULL) > 4096 - 15) {
+                    ok = false;
+                    break;
+                }
+                Insn *in = &list[count + tc];
+                x86_decode(spc, in);
+                if (in->next > page + 4096 || in->next <= in->rip ||
+                    is_monitor_or_stop_op(in->op) || in->op == OP_POPF ||
+                    page_bits_overlap(&have, (u32)(in->rip - page), (u32)(in->next - page))) {
+                    ok = false;
+                    break;
+                }
+                test_w += est_insn_words(in);
+                spc = in->next;
+                tc++;
+                if (insn_is_terminator(in))
+                    break;
+            }
+            if (!ok || tc == 0)
+                continue;
+            for (int k = 0; k < tc; k++)
+                page_bits_add(&have, &list[count + k], page);
+            count += tc;
+            est_words += test_w;
+            blocks_added++;
+            break;
+        }
+        if (base == count)
+            break;
     }
 
     if (blocks_added > 0) {
         for (int i = 1; i < count; i++) {
+            if (list[i - 1].rip <= list[i].rip)
+                continue;
             Insn cur = list[i];
             int j = i - 1;
             while (j >= 0 && list[j].rip > cur.rip) {
@@ -2977,25 +3699,6 @@ static u32 update_byte_mask_xmm(u32 mask, const Insn *in) {
     }
 }
 
-#define MAX_STK_SLOTS 8
-#define LEG32_BORROW_SLOTS 6
-#define LEG32_BORROW_BASE 10 // ARM64 x10..x15 (unused in 32-bit x86; w8/w9 used by emit_x87_res.c)
-
-typedef struct {
-    u8 base;       // 4 (ESP/RSP) or 5 (EBP/RBP)
-    u8 sz;         // 4 or 8
-    i32 disp;
-    int8_t gpr_alias;  // guest GPR (0..15) holding exact value, or -1
-    int8_t mirror_reg; // ARM64 x10..x15 in TR_WALK_LEGACY32, or -1
-    bool valid;
-    bool hoisted;
-} StkSlot;
-
-static StkSlot stk_cache[MAX_STK_SLOTS];
-static int stk_hoist_cnt;
-static int stk_borrow_limit = LEG32_BORROW_SLOTS;
-static u32 stk_mirror_rr;
-
 static inline bool stk_is_leg32_borrow(void) {
     return tr_cpl == 3 && tr_compat && (walk_paging_flags & TR_WALK_LEGACY32) && !tr_single_step;
 }
@@ -3005,6 +3708,20 @@ static inline bool stk_is_frame_mem(const Insn *in) {
            !in->riprel && !in->no_base && in->no_index && (in->base == 4 || in->base == 5) &&
            !in->lock && (in->sz == 4 || (!tr_compat && in->sz == 8)) &&
            in->disp >= -2048 && in->disp <= 2048;
+}
+
+// x87 or MMX, or close enough: SHA instructions are taken for it too.
+static bool touches_x87(const Insn *in) {
+    if (in->op == OP_X87)
+        return true;
+    if (in->op != OP_SSE)
+        return false;
+    int opc = in->opc;
+    if (opc == 0x2A || opc == 0x2C || opc == 0x2D)
+        return in->pfx == 0 || in->pfx == 0x66;
+    if (in->pfx)
+        return opc == 0xD6 && in->pfx != 0x66;
+    return in->sub || (opc >= 0x60 && opc != 0xC2 && opc != 0xC6 && opc != 0xAE);
 }
 
 static void stk_cache_forget(void) {
@@ -3096,6 +3813,13 @@ static int stk_cache_find(u8 base, i32 disp, u8 sz) {
     return -1;
 }
 
+// The slot's value is about to be taken from a register instead of memory, so at each boundary since it became known, that is counted on. (32-bit code, whose slots can
+// stay in registers of their own around a loop, isn't gone back to at all: see resume_note in the monitor.)
+static void stk_cache_used(PcMap *rows, int idx) {
+    for (u32 r = stk_cache[idx].rows; r < BLD->rows[cur_part]; r++)
+        rows[r].rip_off |= PCMAP_NOT_BACK;
+}
+
 static int stk_alloc_slot_idx(void) {
     for (int i = 0; i < MAX_STK_SLOTS; i++)
         if (!stk_cache[i].valid)
@@ -3141,6 +3865,7 @@ static void stk_cache_record(u8 base, i32 disp, u8 sz, int gpr, bool emit_mirror
     } else {
         stk_cache[idx].gpr_alias = (int8_t)gpr;
     }
+    stk_cache[idx].rows = BLD->rows[cur_part];
     if (emit_mirror && stk_is_leg32_borrow() && stk_cache[idx].mirror_reg < 0)
         stk_cache[idx].mirror_reg = stk_alloc_mirror_reg();
     if (emit_mirror && stk_cache[idx].mirror_reg >= 0 && stk_cache[idx].mirror_reg != gpr)
@@ -3702,6 +4427,43 @@ static bool find_unique_inner_loop(const Insn *list, int count, const int *tgt_i
     return true;
 }
 
+// A loop that asks at its top whether to go on, and jumps back there from its bottom, takes three branches a pass if there is one more way out. The processor finishes two a
+// cycle, so this alone keeps such a loop from running a pass a cycle. The question is put behind the jump once more, the other way round: its branch leads to what followed
+// the first one, and behind it goes on what is after the loop. The jump becomes an empty instruction, as others may lead there.
+static void turn_loops(Insn *list, int *count_io) {
+    enum { HEAD = 6, LOOP = 24 };
+    for (int j = 1; j < *count_io; j++) {
+        if (list[j].op != OP_JMP || list[j].target >= list[j].rip || (list[j].target & ~0xfffULL) != (list[j].rip & ~0xfffULL))
+            continue;
+        int top = idx_of_rip(list, j, list[j].target), at = top;
+        if (top < 0 || j - top >= LOOP)
+            continue;
+        for (; at < j && at - top < HEAD - 1 && list[at].next == list[at + 1].rip; at++) {
+            const Insn *in = &list[at];
+            if (in->lock || in->rep || !(in->op == OP_MOV || in->op == OP_MOVZX || in->op == OP_MOVSX || in->op == OP_LEA || in->op == OP_ALU || in->op == OP_INCDEC ||
+                                         in->op == OP_SHIFT || (in->op == OP_SSE && in->sub == 0) || (in->op == OP_VEX && in->vex_map == 1)))
+                break;
+        }
+        if (at >= j || list[at].op != OP_JCC || list[at].next != list[at + 1].rip)
+            continue;
+        const int way_out = idx_of_rip(list, *count_io, list[at].target), len = at - top + 1;
+        if (way_out >= top && way_out <= j) // not out of the loop
+            continue;
+        if (*count_io + len > MAX_INSNS)
+            return;
+        memmove(&list[j + 1 + len], &list[j + 1], (size_t)(*count_io - j - 1) * sizeof(Insn));
+        memcpy(&list[j + 1], &list[top], (size_t)len * sizeof(Insn));
+        Insn *again = &list[j + len];
+        again->cc ^= 1;
+        again->next = list[at].target;
+        again->target = list[at].next;
+        list[j] = (Insn){.op = OP_NOP, .rip = list[j].rip, .next = list[j].target};
+        BLD->mixed = true;
+        *count_io += len;
+        j += len;
+    }
+}
+
 // Tail-duplicate short 1..3-insn diamond merge tails ending in an unconditional flag killer
 // so both incoming arms obtain private straight-line FlagDeopt / shift-alu spans.
 static void duplicate_flag_deopt_diamonds(Insn *list, int *count_io) {
@@ -3786,6 +4548,7 @@ static void duplicate_flag_deopt_diamonds(Insn *list, int *count_io) {
             list[j - 1].next = tail_buf[0].rip;
             memmove(&list[j + len], &list[j + 1], (size_t)(n - (j + 1)) * sizeof(Insn));
             memcpy(&list[j], tail_buf, (size_t)len * sizeof(Insn));
+            BLD->mixed = true;
             *count_io = n + len - 1;
             did_one = true;
             break;
@@ -4057,42 +4820,75 @@ static int detect_peel_ymm_loop(const Insn *list, int loop_L, int loop_R, const 
 }
 
 static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool single) {
-    (void)view;
-    u64 t0 = tr_timing ? mach_absolute_time() : 0;
+    const bool outside = BLD->outside; // the translator lock isn't held, until the end
+    u64 t0 = tr_timing ? mach_absolute_time() : 0, locked_at = 0;
     TrResult res = {0};
     res.frames[0] = res.frames[1] = ~0ULL;
-    static Insn list[MAX_INSNS];
+    Insn *const list = BLD->list;
     walk_cr3 = cr3;
     walk_cpl = cpl;
     fetch_cache_reset();
     tr_cpl = cpl;
     tr_single_step = single;
-    if (tr_needs_flush()) {
+    tr_step = single && (walk_paging_flags & TR_WALK_STEP);
+    stops_on_page(rip & ~0xfffULL);
+    if (!outside && tr_needs_flush()) {
         flush_everything();
         res.flushed = true;
     }
     cur_part = KEY_PART(key);
-    cc_skip_stubs(cur_part);
-    tr_cc = cc_cursor[cur_part];
+    PcMap *map_out = pc_map;
+    u32 *map_used = pc_map_used, *deopt_used = flag_deopt_used;
+    BLD->rows = map_used;
+    BLD->deopt_out = flag_deopt;
+    BLD->insns = 0;
+    BLD->aligned = BLD->mixed = false;
+    if (!outside) {
+        cc_skip_stubs(cur_part);
+        tr_cc = cc_cursor[cur_part];
+    }
     int count = 0;
     u64 pc = rip, page = rip & ~0xfffULL, frame;
-    if (!single) {
+    if (!single && !outside) {
         if (frame_unprotected(rip, &frame)) {
             res.unprotected = frame + 1;
             return res;
         }
-        if (reuse_dead_block((u32)key, cpl, rip, &res)) {
+        if ((!BLD->stops && reuse_dead_block((u32)key, cpl, rip, &res)) || enter_ret_point((u32)key, cpl, rip, &res)) {
             if (tr_timing)
                 stats.translate_ns += mach_absolute_time() - t0;
             return res;
         }
     }
-    fetch_lo = ~0ULL;
-    fetch_hi = 0;
+    fetch_lo = tr_near.lo = ~0ULL;
+    fetch_hi = tr_near.hi = 0;
     // Before the bytes, as the mapping can move at any time: a frame walked after them could be one the block was never read from, and looking again later would agree with it.
     u64 gpa0 = 0, gpa1 = ~0ULL;
     bool ok0 = fetch_walk(rip, &gpa0);
     res.frames[0] = gpa0 & ~0xfffULL;
+    if (ok0 && !single && !cfg.profile_compile_inputs) { // built from a copy of the page, made as far as it is read
+        tr_near.at = BLD->own_page;
+        tr_near.from = ram_at(res.frames[0]);
+        tr_near.page = page;
+        tr_near.have = 0;
+    }
+    if (outside) {
+        if (!ok0 || (IS_KEY_PFN_USER(key) && (res.frames[0] >> 12) != (u64)(key & 0x00FFFFFFu)))
+            return leave_it();
+        // As if it were written where the next block goes now, with the tables as they are now.
+        BLD->own = true;
+        BLD->own_calls_count = 0;
+        BLD->own_first = (u32)(cc_next(cur_part) - cc_base);
+        tr_cc = BLD->own_code + (BLD->own_first & 3);
+        BLD->own_first &= ~3u;
+        map_used = BLD->own_map_used;
+        BLD->rows = map_used;
+        deopt_used = BLD->own_deopt_used;
+        map_used[cur_part] = __atomic_load_n(&pc_map_used[cur_part], __ATOMIC_RELAXED);
+        deopt_used[cur_part] = __atomic_load_n(&flag_deopt_used[cur_part], __ATOMIC_RELAXED);
+        map_out = BLD->own_map - map_used[cur_part];
+        BLD->deopt_out = BLD->own_deopts - deopt_used[cur_part];
+    }
     if (IS_KEY_PFN_USER(key) && (!ok0 || (res.frames[0] >> 12) != (u64)(key & 0x00FFFFFFu))) {
         key = view;
         cur_part = 1;
@@ -4100,9 +4896,17 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         tr_cc = cc_cursor[1];
     }
     compile_inputs_begin(rip, cpl, tr_compat, (u32)key, res.frames[0], single);
+    if (res.frames[0] < cfg.ram_size) { // the chains the block will join, by when it does
+        __builtin_prefetch(&frame_head[cur_part][res.frames[0] >> 12], 1);
+        __builtin_prefetch(&page_head[cur_part][page_slot(rip)], 1);
+    }
     int jmps_followed = 0;
+    u64 stopped_at = 0; // the return point the block ends before
+    const bool at_stop = !single && stop_in(rip, rip + 1); // (for a single one the monitor has asked, or it is on its way already)
     do {
         if ((pc & 0xfff) > 4096 - 15) {
+            if (outside)
+                return leave_it();
             if (!fetch_walk((pc | 0xfff) + 1, &gpa1))
                 gpa1 = ~0ULL;
             if (!single && frame_unprotected((pc | 0xfff) + 1, &frame)) {
@@ -4114,7 +4918,11 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         }
         x86_decode(pc, &list[count]);
         Insn *in = &list[count];
+        if (outside && BLD->gave_up)
+            return leave_it();
         if (in->op == OP_BAD && in->why && !strcmp(in->why, "FETCH_FAULT")) {
+            if (outside)
+                return leave_it();
             if (count == 0) {
                 compile_inputs_reject(TR_CI_FETCH_FAULT);
                 compile_inputs_finish();
@@ -4129,7 +4937,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         // different neighbor page cannot execute stale bytes. Cut before a straddling trailing insn.
         if (IS_KEY_PFN_USER(key) && count > 0 && in->next > page + 4096)
             break;
-        if (!single && in->op == OP_JMP && in->target > in->rip &&
+        if (!single && in->op == OP_JMP && in->target > in->rip && !BLD->stops &&
             (in->target & ~0xfffULL) == page && jmps_followed < 2 && count + 2 < MAX_INSNS) {
             pc = in->target;
             count++;
@@ -4138,13 +4946,26 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         }
         pc = in->next;
         count++;
+        // The code after this call exists already, and nothing would be gained by a copy: the last way out leads there.
+        if (!single && (in->op == OP_CALL || in->op == OP_CALLI) && (pc & ~0xfffULL) == page && has_entry((u32)key, cpl, pc)) {
+            stopped_at = pc;
+            break;
+        }
         if (in->next > page + 4096 && count > 0) {
             // Crossed into the next page: record it, end here.
             if (gpa1 != ~0ULL)
                 res.frames[1] = gpa1 & ~0xfffULL;
+            if (!single && BLD->guard && gpa1 != ~0ULL) {
+                u64 next = (walk_paging_flags & TR_WALK_LEGACY32) ? (u32)(page + 4096) : page + 4096;
+                if (BLD->guard_next != next) {
+                    compile_inputs_reject(TR_CI_UNPROTECTED);
+                    compile_inputs_finish();
+                    return (TrResult){.unguarded = next + 1};
+                }
+            }
             break;
         }
-    } while (!single && count < MAX_INSNS && !insn_is_terminator(&list[count - 1]) && (pc & ~0xfffULL) == page);
+    } while (!single && !at_stop && count < MAX_INSNS && !insn_is_terminator(&list[count - 1]) && (pc & ~0xfffULL) == page && !(BLD->stops && stop_in(pc, pc + 1)));
 
     // If the very first instruction of a PFN-shared user block straddles onto a second page, demote it
     // to a per-view part 1 block so neighbor-page differences between processes remain sound.
@@ -4156,20 +4977,23 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     }
 
     u64 page1_va = (walk_paging_flags & TR_WALK_LEGACY32) ? (u32)(page + 4096) : (page + 4096);
-    bool no_reuse_block = false;
-    if (!single && (tr_compat || tr_cpl == 3) && count > 0 && count < MAX_INSNS && res.frames[1] == ~0ULL)
-        expand_forward_dag(list, &count, key, rip, page);
-    if (!single && tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live && count >= 4 && count < MAX_INSNS - 4)
+    bool no_reuse_block = BLD->stops != 0; // when it is dead the list may be another
+    if (!single && !BLD->stops && (tr_compat || tr_cpl == 3 || !tr_no_fwd_kernel) && count > 0 && count < MAX_INSNS && res.frames[1] == ~0ULL)
+        expand_forward_dag(list, &count, key, rip, page, stopped_at);
+    if (!single && !BLD->stops && !tr_compat && !tr_no_turned_loops && count >= 3)
+        turn_loops(list, &count);
+    if (!single && !BLD->stops && tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live && count >= 4 && count < MAX_INSNS - 4)
         duplicate_flag_deopt_diamonds(list, &count);
 
     // Recognize MSVC _ftol2_sse fast path callees (same-page or cross-page) for 32-bit resident folding.
     if (tr_compat && !single && tr_x87_resident && !(key & KEY_DOMAIN) && !cfg.all_flags_live) {
+        fetch_span();
         for (int k = 0; k < count; k++) {
             Insn *in = &list[k];
             if (in->op != OP_CALL || in->sub != 0)
                 continue;
             u64 t = in->target, cal_page = t & ~0xfffULL;
-            if ((t & 0xfffULL) + 28 > 4096)
+            if ((t & 0xfffULL) + 28 > 4096 || stop_anywhere_in(t, t + 28))
                 continue;
             u64 cal_gpa = 0;
             if (!fetch_walk(t, &cal_gpa))
@@ -4186,6 +5010,10 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     continue;
             }
             const u8 *b = ram_at(cal_gpa);
+            if (tr_near.from && cal_page == page) {
+                tr_near_copy((u32)(t & 0xfffULL), 28);
+                b = tr_near.at + (t & 0xfffULL);
+            }
             if (b[0] == 0x83 && b[1] == 0x3d && b[6] == 0x00 && b[7] == 0x74 &&
                 memcmp(b + 9, "\x55\x8b\xec\x83\xec\x08\x83\xe4\xf8\xdd\x1c\x24\xf2\x0f\x2c\x04\x24\xc9\xc3", 19) == 0) {
                 if (cal_frame != res.frames[0]) {
@@ -4194,6 +5022,11 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         compile_inputs_finish();
                         res.unprotected = frame + 1;
                         return res;
+                    }
+                    if (BLD->guard && BLD->guard_next != cal_page) {
+                        compile_inputs_reject(TR_CI_UNPROTECTED);
+                        compile_inputs_finish();
+                        return (TrResult){.unguarded = cal_page + 1};
                     }
                     res.frames[1] = cal_frame;
                     page1_va = cal_page;
@@ -4206,6 +5039,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         }
     }
 
+    if (outside && BLD->gave_up)
+        return leave_it();
+
     Insn *last = &list[count - 1];
     bool fallthrough_end = !is_uncond_term_op(last->op);
 
@@ -4213,8 +5049,10 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     u8 ext_tgt_live[MAX_INSNS], ext_fall_live[MAX_INSNS];
     bool is_target[MAX_INSNS];
     memset(is_target, 0, (size_t)count * sizeof(bool));
+    bool any_back_edge = false, any_vex = false;
     for (int i = 0; i < count; i++) {
         const Insn *in = &list[i];
+        any_vex |= in->op == OP_VEX;
         tgt_idx[i] = -1;
         fall_idx[i] = -1;
         ext_tgt_live[i] = 0;
@@ -4246,16 +5084,17 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         }
         if (i > 0 && (is_uncond_term_op(list[i - 1].op) || list[i - 1].next != in->rip))
             is_target[i] = true;
+        any_back_edge |= (tgt_idx[i] >= 0 && tgt_idx[i] <= i) || (fall_idx[i] >= 0 && fall_idx[i] <= i);
     }
 
-    static u8 live_after[MAX_INSNS], live_before[MAX_INSNS];
-    if (cfg.all_flags_live) {
+    u8 *const live_after = BLD->live_after, *const live_before = BLD->live_before;
+    if (cfg.all_flags_live || tr_step) {
         memset(live_after, F_ARITH, (size_t)count);
         memset(live_before, F_ARITH, (size_t)count);
     } else {
         memset(live_after, 0, (size_t)count);
         memset(live_before, 0, (size_t)count);
-        bool changed = true;
+        bool changed = any_back_edge;
         for (int pass = 0; pass < 8 && changed; pass++) {
             changed = false;
             for (int i = count - 1; i >= 0; i--) {
@@ -4292,14 +5131,52 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         }
     }
 
-    static u8 arch_live_after[MAX_INSNS], arch_live_before[MAX_INSNS];
-    if (cfg.all_flags_live) {
+    u8 *const arch_live_after = BLD->arch_live_after, *const arch_live_before = BLD->arch_live_before;
+    if (cfg.all_flags_live || tr_step) {
         memset(arch_live_after, F_ARITH, (size_t)count);
         memset(arch_live_before, F_ARITH, (size_t)count);
     } else {
         memset(arch_live_after, 0, (size_t)count);
         memset(arch_live_before, 0, (size_t)count);
-        bool changed = true;
+        bool changed = any_back_edge;
+        // Without an edge going backwards every successor is final before its predecessors are looked at: one walk does both.
+        for (int i = any_back_edge ? -1 : count - 1; i >= 0; i--) {
+            const Insn *in = &list[i];
+            u8 ft = fall_idx[i] >= 0 ? live_before[fall_idx[i]] : ext_fall_live[i];
+            u8 aft = fall_idx[i] >= 0 ? arch_live_before[fall_idx[i]] : ext_fall_live[i];
+            bool fold = false;
+            u8 out_f = ft, aout_f = aft;
+            switch (in->op) {
+                case OP_JMP:
+                    out_f = tgt_idx[i] >= 0 ? live_before[tgt_idx[i]] : ext_tgt_live[i];
+                    aout_f = tgt_idx[i] >= 0 ? arch_live_before[tgt_idx[i]] : ext_tgt_live[i];
+                    break;
+                case OP_JMPI:
+                case OP_RET:
+                case OP_BAD:
+                case OP_UD:
+                case OP_IRET:
+                case OP_CALLI:
+                    out_f = aout_f = F_ARITH;
+                    break;
+                case OP_CALL:
+                    fold = in->sub == CALL_SUB_FTOL2_SSE;
+                    if (!fold)
+                        out_f = aout_f = ext_tgt_live[i];
+                    break;
+                case OP_JCC:
+                case OP_JRCXZ:
+                    out_f |= tgt_idx[i] >= 0 ? live_before[tgt_idx[i]] : ext_tgt_live[i];
+                    aout_f |= tgt_idx[i] >= 0 ? arch_live_before[tgt_idx[i]] : ext_tgt_live[i];
+                    break;
+                default:
+                    break;
+            }
+            live_after[i] = out_f;
+            arch_live_after[i] = aout_f;
+            live_before[i] = fold ? 0 : (u8)((out_f & ~in->writes) | insn_reads(in));
+            arch_live_before[i] = fold ? 0 : (u8)((aout_f & ~in->writes) | in->reads);
+        }
         for (int pass = 0; pass < 8 && changed; pass++) {
             changed = false;
             for (int i = count - 1; i >= 0; i--) {
@@ -4336,14 +5213,14 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         }
     }
 
-    static u8 muldiv_hi_live[MAX_INSNS];
+    u8 *const muldiv_hi_live = BLD->muldiv_hi_live;
     compute_muldiv_hi_live(list, count, is_target, muldiv_hi_live);
 
-    static u16 zext32_before[MAX_INSNS];
+    u16 *const zext32_before = BLD->zext32_before;
     if (tr_compat || single) {
         memset(zext32_before, 0, (size_t)count * sizeof(u16));
     } else {
-        static bool zseen[MAX_INSNS];
+        bool *const zseen = BLD->zseen;
         for (int i = 0; i < count; i++) {
             zext32_before[i] = i == 0 ? 0 : 0xFFFFu;
             zseen[i] = (i == 0);
@@ -4496,12 +5373,12 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     if (!zseen[s]) {
                         zext32_before[s] = out;
                         zseen[s] = true;
-                        zchg = true;
+                        zchg |= any_back_edge;
                     } else {
                         u16 nw = (u16)(zext32_before[s] & out);
                         if (nw != zext32_before[s]) {
                             zext32_before[s] = nw;
-                            zchg = true;
+                            zchg |= any_back_edge;
                         }
                     }
                 }
@@ -4516,19 +5393,27 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         }
     }
 
+    if (res.frames[0] < cfg.ram_size)
+        __builtin_prefetch(&frame_head[cur_part][res.frames[0] >> 12], 1);
+    __builtin_prefetch(&page_head[cur_part][page_slot(rip)], 1);
+    if (view >= 0 && view < MAX_VIEWS)
+        __builtin_prefetch(cfg.priv + OFF_HASH + (u64)view * HASH_BYTES + (u64)view_hash_first(rip) * 16, 1);
     block_insns = list;
     insn_total = count;
     pend_count = 0;
+    pend_key = key;
+    pend_page = page;
     fwd_count = 0;
     l1_miss_count = 0;
     stack_run_count = 0;
+    BLD->ret_ahead = 0;
     bool tr_osxsave_checked = false;
     u32 *start = tr_cc;
     if (ctx_ptr->vcpu_count > 1) // a kill patches the entry word under peers running it: nop to svc is a change the architecture allows, an arbitrary word isn't
         E(0xD503201Fu);
     u32 first_deopt_part = cur_part ? (OFF_FLAG_DEOPT2 - OFF_FLAG_DEOPT) / sizeof(FlagDeopt) : 0;
     u32 max_deopt_part = (u32)(cur_part ? FLAG_DEOPT_ENTRIES_1 : FLAG_DEOPT_ENTRIES);
-    u32 deopt0 = flag_deopt_used[cur_part];
+    u32 deopt0 = deopt_used[cur_part];
     u32 deopt_cnt = 0;
     bool deopt_active = false;
     int deopt_kill = -1;
@@ -4548,7 +5433,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     IncDecExit incdec_exits[MAX_PENDING];
     int incdec_exit_count = 0;
 
-    u32 map0 = pc_map_used[cur_part];
+    u32 map0 = map_used[cur_part];
     u32 first_map_part = cur_part ? (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap) : 0;
     u32 max_pcmap_part = (u32)(cur_part ? PCMAP_ENTRIES_1 : PCMAP_ENTRIES);
     u32 *last_arm = NULL;
@@ -4597,7 +5482,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     int peel_hdr_kill = -1;
     u8 peel_hdr_flive = 0;
     if (has_unique_loop && (loop_R - loop_L + 1) >= 2 && (loop_R - loop_L + 1) <= 64 &&
-        (pc_map_used[cur_part] + (u32)(count + (loop_R - loop_L + 1) + 8) <= first_map_part + max_pcmap_part)) {
+        (map_used[cur_part] + (u32)(count + (loop_R - loop_L + 1) + 8) <= first_map_part + max_pcmap_part)) {
         int backL_cnt = 0;
         bool ok = true;
         for (int k = loop_L; k <= loop_R; k++) {
@@ -4798,8 +5683,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             if (!single && tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
                 backL_cnt == 1 && !is_target[loop_R] && loop_R - loop_L >= 2 && loop_R - loop_L <= 48 &&
                 deopt_cnt + (u32)(2 * (loop_R - loop_L + 2) + 8) <= 255u &&
-                flag_deopt_used[cur_part] + (u32)(2 * (loop_R - loop_L + 2) + 8) <= first_deopt_part + max_deopt_part &&
-                pc_map_used[cur_part] + 8u < first_map_part + max_pcmap_part &&
+                deopt_used[cur_part] + (u32)(2 * (loop_R - loop_L + 2) + 8) <= first_deopt_part + max_deopt_part &&
+                map_used[cur_part] + 8u < first_map_part + max_pcmap_part &&
                 (u32)(tr_cc - start) < 40000u) {
                 const Insn *cmp_in = &list[loop_R - 1];
                 const Insn *jcc_in = &list[loop_R];
@@ -4852,7 +5737,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     int peel_ymm_cnt = 0;
     if (tr_opt_ymm_cache && !single && !tr_compat && tr_has_avx &&
         has_unique_loop && peel_neon_touched && (loop_R - loop_L + 1) >= 2 && (loop_R - loop_L + 1) <= 64 &&
-        (pc_map_used[cur_part] + (u32)(count + (loop_R - loop_L + 1) + 8) <= first_map_part + max_pcmap_part)) {
+        (map_used[cur_part] + (u32)(count + (loop_R - loop_L + 1) + 8) <= first_map_part + max_pcmap_part)) {
         // Verify unique single back-edge to loop_L and loop safety (matching peel_self_loop rules).
         int y_back = 0;
         bool y_ok = true;
@@ -4883,7 +5768,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         }
     }
 
-    static YmmInsnHint ymm_hints[MAX_INSNS];
+    YmmInsnHint *const ymm_hints = BLD->ymm_hints;
 
     typedef struct {
         int lo, hi;
@@ -4903,6 +5788,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     }
 
     peel_fix_count = 0;
+    u16 ret_at[MAX_INSNS]; // the instructions after calls
+    int ret_count = 0;
     u32 *mmx_epilogue_fix_site = NULL;
     u32 *run_done = NULL;
     int run_end = -1;
@@ -4914,7 +5801,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         tr_peel_loop_rip = (ph_kind == 1) ? list[loop_L].rip : 0;
         tr_peel_phase_lo = ph_lo;
 
-        if (tr_opt_ymm_cache && !single && !tr_compat && tr_has_avx)
+        int span_known = -1; // where the straight run being emitted ends, once looked up
+        bool use_ymm_hints = any_vex && tr_opt_ymm_cache && !single && !tr_compat && tr_has_avx;
+        if (use_ymm_hints)
             compute_ymm_hints(list, ph_lo, ph_hi, is_target, loop_L, ph_kind, ymm_hints);
 
         if (ph_kind == 2) {
@@ -4927,10 +5816,11 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 fix(peel_fix[pf].site, peel_fix[pf].form, preload_entry);
             peel_fix_count = 0;
             if (peel_ymm_cnt > 0) {
-                pc_map[pc_map_used[cur_part]].arm_word = (u16)(preload_entry - start);
-                pc_map[pc_map_used[cur_part]].rip_off = (u16)(list[loop_L].rip - rip);
-                pc_map_used[cur_part]++;
+                map_out[map_used[cur_part]].arm_word = (u16)(preload_entry - start);
+                map_out[map_used[cur_part]].rip_off = (u16)(list[loop_L].rip - rip);
+                map_used[cur_part]++;
                 tr_ymm_cache_emit_preload(peel_ymm_regs, peel_ymm_cnt);
+                BLD->aligned = true;
                 while (((uintptr_t)tr_cc & 15) != 0)
                     E(0xD503201Fu); // nop: 16B-align Pass 1 hot loop header (fast_entry)
             }
@@ -4958,7 +5848,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             stk_borrow_limit = peel_stk_guarded ? (LEG32_BORROW_SLOTS - 1) : LEG32_BORROW_SLOTS;
             if (peel_hdr_deopt_ok && peel_hdr_kill >= loop_L &&
                 (u32)(fast_entry - start) < 65000u && deopt_cnt < 255u &&
-                flag_deopt_used[cur_part] < first_deopt_part + max_deopt_part) {
+                deopt_used[cur_part] < first_deopt_part + max_deopt_part) {
                 deopt_cur = peel_hdr_fd;
                 deopt_cur.arm_lo = (u16)(preload_entry - start);
                 deopt_kill = peel_hdr_kill;
@@ -4981,7 +5871,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 u32 epi_lo = (u32)(tr_cc - start);
                 tr_emit_mm_store_d28(peel_mmx_loop_spill_mm);
                 if (!tr_no_flag_deopt && !cfg.all_flags_live &&
-                    deopt_cnt < 255u && flag_deopt_used[cur_part] < first_deopt_part + max_deopt_part) {
+                    deopt_cnt < 255u && deopt_used[cur_part] < first_deopt_part + max_deopt_part) {
                     u32 epi_hi = (u32)(tr_cc - start);
                     if (epi_hi > epi_lo && epi_hi <= 65535u) {
                         FlagDeopt fd = {
@@ -4990,7 +5880,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             .op = FDEOPT_MMX_SPILL,
                             .dst = (u8)peel_mmx_loop_spill_mm,
                         };
-                        flag_deopt[flag_deopt_used[cur_part]++] = fd;
+                        BLD->deopt_out[deopt_used[cur_part]++] = fd;
                         deopt_cnt++;
                     }
                 }
@@ -5066,24 +5956,34 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     tr_ymm_cache_flush_and_drop();
             }
             tr_ymm_cache_set_defer(!single && !deopt_active && !mmx_deopt_active);
-            tr_ymm_cache_set_hint((tr_opt_ymm_cache && !single && !tr_compat && tr_has_avx) ? &ymm_hints[i] : NULL);
+            tr_ymm_cache_set_hint(use_ymm_hints ? &ymm_hints[i] : NULL);
             tr_sha256_cache_before_insn(in);
             insn_arm[i] = tr_cc;
             if (joined)
                 tr_ad_page = ~0ULL;
             if (last_arm)
-                stats.op_words[last_op & 127] += (u64)(tr_cc - last_arm);
+                BLD->op_words[last_op & 127] += (u64)(tr_cc - last_arm);
             last_arm = tr_cc;
             last_op = in->op;
-            stats.op_insns[in->op & 127]++;
+            BLD->op_insns[in->op & 127]++;
             if (!tr_ymm_cache_has_dirty()) {
-                pc_map[pc_map_used[cur_part]].arm_word = (u16)(tr_cc - start);
-                pc_map[pc_map_used[cur_part]].rip_off = (u16)(in->rip - rip);
-                pc_map_used[cur_part]++;
+                map_out[map_used[cur_part]].arm_word = (u16)(tr_cc - start);
+                map_out[map_used[cur_part]].rip_off = (u16)(in->rip - rip) | (BLD->ret_ahead ? PCMAP_RSP | PCMAP_NOT_BACK : 0);
+                map_used[cur_part]++;
                 ymm_last_pcmap_cc = tr_cc;
             }
-            stats.insns++;
+            if (at_stop && i == 0) { // a branch back to it asks again
+                svc(SVC_CODE_STOP);
+                map_out[map_used[cur_part]] = (PcMap){(u16)(tr_cc - start), 0};
+                map_used[cur_part]++;
+            }
+            BLD->insns++;
             tr_zext32_cur = zext32_before[i];
+            if (i > ph_lo && (list[i - 1].op == OP_CALL || list[i - 1].op == OP_CALLI) && list[i - 1].next == in->rip && list[i - 1].sub != CALL_SUB_FTOL2_SSE &&
+                !single && !tr_no_ret_points && (ph_kind == 0 || ph_kind == 3)) {
+                ret_at[ret_count++] = (u16)i;
+                E(WORD_NOP);
+            }
             if (ph_kind == 1 && i == loop_L && peel_stk_guarded && peel_stk_cnt > 0) {
                 if (peel_stk_min_off == 0)
                     mov_reg(0, LEG32_BORROW_BASE + 5, peel_stk_guard_base);
@@ -5108,6 +6008,40 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     }
                 }
             }
+        StackMoves moves;
+        if (!run_done && !single && !tr_compat && !tr_no_stack_moves && !BLD->ret_ahead && (ph_kind == 0 || ph_kind == 3) && !deopt_active && !mmx_deopt_active &&
+            map_used[cur_part] + MOVES_MAX + 64u < first_map_part + max_pcmap_part && stack_moves(in, ph_hi + 1 - i, &is_target[i], &live_after[i], &moves)) {
+            if (tr_ymm_cache_has_dirty()) { // what the first one didn't need in memory: a later one can fault
+                tr_ymm_cache_flush_dirty();
+                map_out[map_used[cur_part]].arm_word = (u16)(tr_cc - start);
+                map_out[map_used[cur_part]].rip_off = (u16)(in->rip - rip);
+                map_used[cur_part]++;
+                ymm_last_pcmap_cc = tr_cc;
+            }
+            for (int k = 0; k < moves.len; k++) {
+                const Insn *mv = &list[i + k];
+                if (k) {
+                    insn_arm[i + k] = NULL;
+                    BLD->op_insns[mv->op & 127]++;
+                    BLD->insns++;
+                    if (moves.kind[k] != MOVE_ADJUST || (!moves.up && k + 1 == moves.len)) { // the others are no code
+                        map_out[map_used[cur_part]].arm_word = (u16)(tr_cc - start);
+                        map_out[map_used[cur_part]].rip_off = (u16)(mv->rip - rip) | PCMAP_RSP | PCMAP_NOT_BACK;
+                        map_used[cur_part]++;
+                        ymm_last_pcmap_cc = tr_cc;
+                    }
+                }
+                emit_stack_move(mv, &moves, k, live_after[i + k]);
+                tr_track_update(mv);
+                tr_alignment_update(mv);
+                stk_cache_update_ex(mv, false);
+            }
+            if (moves.to_ret)
+                BLD->ret_ahead = 8 + (i32)list[i + moves.len].imm;
+            tr_ad_page = ~0ULL;
+            i += moves.len - 1;
+            goto check_non_adj;
+        }
         if (!run_done && !single) {
             int len = stack_run_len(in, ph_hi + 1 - i);
             for (int k = 1; k < len; k++) {
@@ -5124,7 +6058,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 bool can_ool = ool_range_ok && !tr_peel_pass0 &&
                                !deopt_active && !mmx_deopt_active &&
                                stack_run_count < 16 &&
-                               pc_map_used[cur_part] + (u32)len + 64u < first_map_part + max_pcmap_part;
+                               map_used[cur_part] + (u32)len + 64u < first_map_part + max_pcmap_part;
                 if (can_ool) {
                     u32 *branch_site = NULL;
                     emit_stack_run(in, len, true, use_tbz, &branch_site);
@@ -5133,8 +6067,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     stk_cache_forget();
                     for (int k = i + 1; k < i + len; k++) {
                         insn_arm[k] = NULL;
-                        stats.op_insns[list[k].op & 127]++;
-                        stats.insns++;
+                        BLD->op_insns[list[k].op & 127]++;
+                        BLD->insns++;
                     }
                     i += len - 1;
                     goto check_non_adj;
@@ -5143,15 +6077,19 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 run_end = i + len;
             }
         }
-        int span_end = i + 1;
-        while (span_end <= ph_hi && !is_target[span_end] && list[span_end].rip == list[span_end - 1].next)
-            span_end++;
+        int span_end = span_known;
+        if (span_end <= i) {
+            span_end = i + 1;
+            while (span_end <= ph_hi && !is_target[span_end] && list[span_end].rip == list[span_end - 1].next)
+                span_end++;
+            span_known = span_end;
+        }
         if (tr_x87_resident && !single &&
             (in->op == OP_X87 || (in->op == OP_CALL && in->sub == CALL_SUB_FTOL2_SSE && live_after[i] == 0)) &&
             !cfg.all_flags_live && !deopt_active && !mmx_deopt_active) {
             TrX87PcMapCtx pcm_ctx = {
-                .dst = pc_map,
-                .n = &pc_map_used[cur_part],
+                .dst = map_out,
+                .n = &map_used[cur_part],
                 .cap = first_map_part + max_pcmap_part,
                 .start = start,
                 .base_rip = rip,
@@ -5170,8 +6108,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 byte_mask_xmm = 0;
                 for (int k = i + 1; k < i + n; k++) {
                     insn_arm[k] = NULL;
-                    stats.op_insns[list[k].op & 127]++;
-                    stats.insns++;
+                    BLD->op_insns[list[k].op & 127]++;
+                    BLD->insns++;
                 }
                 i += n - 1;
                 goto check_non_adj;
@@ -5191,8 +6129,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 emit_x87_fstp_cvttsd2si(in, next->reg);
                 tr_ad_cache_set_enabled(true);
                 insn_arm[i + 1] = NULL;
-                stats.op_insns[next->op & 127]++;
-                stats.insns++;
+                BLD->op_insns[next->op & 127]++;
+                BLD->insns++;
                 tr_track_forget();
                 stk_cache_forget();
                 tr_sse_state_forget();
@@ -5206,10 +6144,10 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             in->sub == 3 && ((in->opc >> 3) & 7) == 5 && i + 1 < span_end && !is_target[i + 1] &&
             list[i + 1].op == OP_X87 && !list[i + 1].rm_reg &&
             list[i + 1].sub == 3 && ((list[i + 1].opc >> 3) & 7) == 7 &&
-            pc_map_used[cur_part] + 4u < first_map_part + max_pcmap_part) {
+            map_used[cur_part] + 4u < first_map_part + max_pcmap_part) {
             TrX87PcMapCtx pcm_ctx = {
-                .dst = pc_map,
-                .n = &pc_map_used[cur_part],
+                .dst = map_out,
+                .n = &map_used[cur_part],
                 .cap = first_map_part + max_pcmap_part,
                 .start = start,
                 .base_rip = rip,
@@ -5220,8 +6158,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             tr_ad_cache_set_enabled(true);
             if (did_m80) {
                 insn_arm[i + 1] = NULL;
-                stats.op_insns[OP_X87]++;
-                stats.insns++;
+                BLD->op_insns[OP_X87]++;
+                BLD->insns++;
                 tr_track_forget();
                 stk_cache_forget();
                 tr_sse_state_forget();
@@ -5246,8 +6184,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 byte_mask_xmm = 0;
                 for (int k = i + 1; k < i + n; k++) {
                     insn_arm[k] = NULL;
-                    stats.op_insns[list[k].op & 127]++;
-                    stats.insns++;
+                    BLD->op_insns[list[k].op & 127]++;
+                    BLD->insns++;
                 }
                 i += n - 1;
                 goto check_non_adj;
@@ -5265,8 +6203,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     tr_alignment_forget();
                     for (int k = i + 1; k < i + n; k++) {
                         insn_arm[k] = NULL;
-                        stats.op_insns[list[k].op & 127]++;
-                        stats.insns++;
+                        BLD->op_insns[list[k].op & 127]++;
+                        BLD->insns++;
                     }
                     tr_track_forget();
                     if ((ph_kind == 1 || ph_kind == 2) && peel_stk_cnt > 0)
@@ -5284,8 +6222,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             if (tr_try_emit_mov_shufps_fusion(in, next) || tr_try_emit_mov_sse_alu_fusion(in, next)) {
                 tr_sha256_cache_before_insn(next);
                 insn_arm[i + 1] = NULL;
-                stats.op_insns[next->op & 127]++;
-                stats.insns++;
+                BLD->op_insns[next->op & 127]++;
+                BLD->insns++;
                 byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
                 byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, next);
                 tr_track_update(in);
@@ -5299,6 +6237,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 goto check_non_adj;
             }
         }
+        tr_byte_masks = byte_mask_xmm;
         if (tr_opt_pmovmskb_shrn && !single && !run_done && !deopt_active && in->rm_reg &&
             ((in->op == OP_SSE && in->sub == 0 && in->pfx == 0x66 && in->opc == 0xD7) ||
              (in->op == OP_VEX && in->vex_map == 1 && in->pfx == 0x66 && in->opc == 0xD7 && in->vvvv == 0))) {
@@ -5311,8 +6250,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     (nx->sz == 4 || nx->sz == 8) && live_after[i + 1] == 0) {
                     tr_emit_shrn_pmovmskb_bitscan(in->rm, pm_256, known_mask, nx);
                     insn_arm[i + 1] = NULL;
-                    stats.op_insns[nx->op & 127]++;
-                    stats.insns++;
+                    BLD->op_insns[nx->op & 127]++;
+                    BLD->insns++;
                     tr_track_update(in);
                     tr_track_update(nx);
                     tr_alignment_update(in);
@@ -5373,9 +6312,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     tr_sse_mark_neon_used();
                     insn_arm[i + 1] = NULL;
                     insn_arm[i + 2] = NULL;
-                    stats.op_insns[in1->op & 127]++;
-                    stats.op_insns[in2->op & 127]++;
-                    stats.insns += 2;
+                    BLD->op_insns[in1->op & 127]++;
+                    BLD->op_insns[in2->op & 127]++;
+                    BLD->insns += 2;
                     tr_track_update(in);
                     tr_track_update(in1);
                     tr_track_update(in2);
@@ -5400,13 +6339,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             if (tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
                 (!deopt_active || i == deopt_kill) && live_after[i] == 0 && live_after[i + 1] != 0 &&
                 deopt_cnt + d_slots <= 255u &&
-                flag_deopt_used[cur_part] + d_slots <= first_deopt_part + max_deopt_part &&
+                deopt_used[cur_part] + d_slots <= first_deopt_part + max_deopt_part &&
                 (u32)(tr_cc - start) < 65000u &&
                 can_defer_flag_insn(next, &cand)) {
                 bool spf = false, saf = false;
                 kill2 = find_flag_deopt_kill(list, i + 1, span_end, ph_hi, live_before, page, list, count, &cand, &spf, &saf);
                 if (kill2 > i + 1 && !spf && !saf && tr_try_emit_shift_alu(in, 0, next, 0)) {
-                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                       first_deopt_part, max_deopt_part, start);
                     deopt_cur = cand;
                     deopt_cur.arm_lo = (u16)(tr_cc - start);
@@ -5420,8 +6359,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 fused = true;
             if (fused) {
                 insn_arm[i + 1] = NULL;
-                stats.op_insns[next->op & 127]++;
-                stats.insns++;
+                BLD->op_insns[next->op & 127]++;
+                BLD->insns++;
                 tr_track_update(in);
                 tr_track_update(next);
                 tr_alignment_update(in);
@@ -5442,7 +6381,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 live_after[i + 1] != 0 && !in->has_imm && !in->memop && in->rm_reg &&
                 !in->high_reg && !in->high_rm && (in->sz == 4 || in->sz == 8) &&
                 deopt_cnt + d_slots <= 255u &&
-                flag_deopt_used[cur_part] + d_slots <= first_deopt_part + max_deopt_part &&
+                deopt_used[cur_part] + d_slots <= first_deopt_part + max_deopt_part &&
                 (u32)(tr_cc - start) < 65000u) {
                 int mov_dst = in->to_reg ? in->reg : in->rm;
                 int mov_src = in->to_reg ? in->rm : in->reg;
@@ -5469,7 +6408,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     bool spf = false, saf = false;
                     int kill2 = find_flag_deopt_kill(list, i + 1, span_end, ph_hi, live_before, page, list, count, &cand, &spf, &saf);
                     if (kill2 > i + 1 && !spf && !saf && tr_try_emit_mov_alu_fusion(in, next, 0)) {
-                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                           first_deopt_part, max_deopt_part, start);
                         deopt_cur = cand;
                         deopt_cur.arm_lo = (u16)(tr_cc - start);
@@ -5485,8 +6424,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 fused = true;
             if (fused) {
                 insn_arm[i + 1] = NULL;
-                stats.op_insns[next->op & 127]++;
-                stats.insns++;
+                BLD->op_insns[next->op & 127]++;
+                BLD->insns++;
                 tr_track_update(in);
                 tr_track_update(next);
                 tr_alignment_update(in);
@@ -5504,6 +6443,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             if (stk_is_frame_mem(in) && !in->high_reg && (in->sub == ALU_CMP || in->sub == ALU_TEST)) {
                 int hit = stk_cache_find(in->base, (i32)in->disp, in->sz);
                 if (hit >= 0) {
+                    stk_cache_used(map_out, hit);
                     int src_r = stk_cache[hit].gpr_alias >= 0 ? stk_cache[hit].gpr_alias : stk_cache[hit].mirror_reg;
                     stk_alu_tmp = *in;
                     stk_alu_tmp.memop = false;
@@ -5525,8 +6465,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 if (!ok_dead && tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
                     (!deopt_active || i == deopt_kill) && arch_live_after[i + 1] == 0 &&
                     deopt_cnt + mslots <= 255u &&
-                    flag_deopt_used[cur_part] + mslots <= first_deopt_part + max_deopt_part &&
-                    pc_map_used[cur_part] + 1u < first_map_part + max_pcmap_part &&
+                    deopt_used[cur_part] + mslots <= first_deopt_part + max_deopt_part &&
+                    map_used[cur_part] + 1u < first_map_part + max_pcmap_part &&
                     (u32)(tr_cc - start) < 65000u &&
                     build_cmp_test_deopt(alu_in, &mcmp_deopt, &mem_save) && mem_save == 1) {
                     u8 tlive = tgt_idx[i + 1] >= 0 ? live_before[tgt_idx[i + 1]] : ext_tgt_live[i + 1];
@@ -5538,15 +6478,15 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     ldst(1, alu_in->sz, S0, addr_prepare(alu_in, alu_in->sz));
                     if (!ok_dead) {
                         if (deopt_active) {
-                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                               first_deopt_part, max_deopt_part, start);
                             deopt_kill = -1;
                         }
                         mov_reg(alu_in->sz == 8, R_PF, S0);
                     }
                     insn_arm[i + 1] = NULL;
-                    stats.op_insns[OP_JCC]++;
-                    stats.insns++;
+                    BLD->op_insns[OP_JCC]++;
+                    BLD->insns++;
                     emit_branch_cbz_target(next->target, i + 1, next->cc == 5 ? 1 : 0, alu_in->sz == 8, S0);
                     if (!ok_dead) {
                         deopt_cur = mcmp_deopt;
@@ -5575,7 +6515,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 u32 cslots = (deopt_active ? 1u : 0u) + (mmx_deopt_active ? 1u : 0u) + 2u;
                 if (ti > i + 1 && ti <= ph_hi && is_target[ti] &&
                     deopt_cnt + cslots <= 255u &&
-                    flag_deopt_used[cur_part] + cslots <= first_deopt_part + max_deopt_part &&
+                    deopt_used[cur_part] + cslots <= first_deopt_part + max_deopt_part &&
                     (u32)(tr_cc - start) < 65000u) {
                     bool skip_ok = true;
                     for (int m = 0; m < count && skip_ok; m++) {
@@ -5610,14 +6550,14 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         (void)skip_mem;
                         if (kill2 >= ti && !spf && !saf) {
                             if (deopt_active) {
-                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                   first_deopt_part, max_deopt_part, start);
                                 deopt_kill = -1;
                             }
                             mov_reg(alu_in->sz == 8, R_PF, alu_in->rm);
                             insn_arm[i + 1] = NULL;
-                            stats.op_insns[OP_JCC]++;
-                            stats.insns++;
+                            BLD->op_insns[OP_JCC]++;
+                            BLD->insns++;
                             emit_branch_cbz_target(next->target, i + 1, next->cc == 5 ? 1 : 0, alu_in->sz == 8, alu_in->rm);
                             deopt_cur = cb_deopt;
                             deopt_cur.arm_lo = (u16)(tr_cc - start);
@@ -5651,8 +6591,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 u32 cslots = (deopt_active ? 1u : 0u) + (mmx_deopt_active ? 1u : 0u) + 2u;
                 u8 tlive = tgt_idx[i + 1] >= 0 ? live_before[tgt_idx[i + 1]] : ext_tgt_live[i + 1];
                 if (tlive == 0 && deopt_cnt + cslots <= 255u &&
-                    flag_deopt_used[cur_part] + cslots <= first_deopt_part + max_deopt_part &&
-                    pc_map_used[cur_part] + 1u < first_map_part + max_pcmap_part &&
+                    deopt_used[cur_part] + cslots <= first_deopt_part + max_deopt_part &&
+                    map_used[cur_part] + 1u < first_map_part + max_pcmap_part &&
                     (u32)(tr_cc - start) < 65000u &&
                     build_cmp_test_deopt(alu_in, &jcc_deopt, &jcc_mem_save)) {
                     jcc_kill2 = find_flag_deopt_kill_ex(list, i + 2, span_end, ph_hi, live_before, page, list, count,
@@ -5673,7 +6613,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         (alu_in->sub == ALU_CMP && alu_in->has_imm && alu_in->imm == 0)) {
                         if (cmp_jcc_deopt) {
                             if (deopt_active) {
-                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                   first_deopt_part, max_deopt_part, start);
                                 deopt_kill = -1;
                             }
@@ -5682,7 +6622,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             if (jcc_saf)
                                 mov_reg(jcc_deopt.sz == 8, R_AF, alu_in->to_reg ? alu_in->rm : alu_in->reg);
                         } else if (peel_hdr_edge && deopt_active) {
-                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                               first_deopt_part, max_deopt_part, start);
                             deopt_kill = -1;
                         }
@@ -5694,7 +6634,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             can_emit_branch_tbz_target(next->target, i + 1, list)) {
                             if (cmp_jcc_deopt) {
                                 if (deopt_active) {
-                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                       first_deopt_part, max_deopt_part, start);
                                     deopt_kill = -1;
                                 }
@@ -5703,7 +6643,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                                 if (jcc_saf)
                                     mov_reg(jcc_deopt.sz == 8, R_AF, alu_in->to_reg ? alu_in->rm : alu_in->reg);
                             } else if (peel_hdr_edge && deopt_active) {
-                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                   first_deopt_part, max_deopt_part, start);
                                 deopt_kill = -1;
                             }
@@ -5719,14 +6659,14 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             int bit = __builtin_ctzll(mask) + (alu_in->high_rm ? 8 : 0);
                             if (cmp_jcc_deopt) {
                                 if (deopt_active) {
-                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                       first_deopt_part, max_deopt_part, start);
                                     deopt_kill = -1;
                                 }
                                 if (jcc_spf)
                                     mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->to_reg ? alu_in->reg : alu_in->rm);
                             } else if (peel_hdr_edge && deopt_active) {
-                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                   first_deopt_part, max_deopt_part, start);
                                 deopt_kill = -1;
                             }
@@ -5739,7 +6679,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             ((alu_in->sub == ALU_TEST && !alu_in->has_imm && alu_in->reg == alu_in->rm && !alu_in->high_reg) ||
                              (alu_in->sub == ALU_CMP && alu_in->has_imm && (((u32)alu_in->imm & mask) == 0)))) {
                             if (peel_hdr_edge && deopt_active) {
-                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                   first_deopt_part, max_deopt_part, start);
                                 deopt_kill = -1;
                             }
@@ -5758,13 +6698,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     if (can_emit_branch_tbz_target(next->target, i + 1, list)) {
                         if (cmp_jcc_deopt) {
                             if (deopt_active) {
-                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                   first_deopt_part, max_deopt_part, start);
                                 deopt_kill = -1;
                             }
                             if (jcc_spf) mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->rm);
                         } else if (peel_hdr_edge && deopt_active) {
-                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                               first_deopt_part, max_deopt_part, start);
                             deopt_kill = -1;
                         }
@@ -5779,13 +6719,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             can_emit_branch_tbz_target(next->target, i + 1, list)) {
                             if (cmp_jcc_deopt) {
                                 if (deopt_active) {
-                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                       first_deopt_part, max_deopt_part, start);
                                     deopt_kill = -1;
                                 }
                                 if (jcc_spf) mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->rm);
                             } else if (peel_hdr_edge && deopt_active) {
-                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                   first_deopt_part, max_deopt_part, start);
                                 deopt_kill = -1;
                             }
@@ -5798,13 +6738,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             if (logimm(mask, sf, &enc)) {
                                 if (cmp_jcc_deopt) {
                                     if (deopt_active) {
-                                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                           first_deopt_part, max_deopt_part, start);
                                         deopt_kill = -1;
                                     }
                                     if (jcc_spf) mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->rm);
                                 } else if (peel_hdr_edge && deopt_active) {
-                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                       first_deopt_part, max_deopt_part, start);
                                     deopt_kill = -1;
                                 }
@@ -5818,13 +6758,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             can_emit_branch_tbz_target(next->target, i + 1, list)) {
                             if (cmp_jcc_deopt) {
                                 if (deopt_active) {
-                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                       first_deopt_part, max_deopt_part, start);
                                     deopt_kill = -1;
                                 }
                                 if (jcc_spf) mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->rm);
                             } else if (peel_hdr_edge && deopt_active) {
-                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                   first_deopt_part, max_deopt_part, start);
                                 deopt_kill = -1;
                             }
@@ -5836,13 +6776,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             if (logimm(mask, sf, &enc)) {
                                 if (cmp_jcc_deopt) {
                                     if (deopt_active) {
-                                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                           first_deopt_part, max_deopt_part, start);
                                         deopt_kill = -1;
                                     }
                                     if (jcc_spf) mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->rm);
                                 } else if (peel_hdr_edge && deopt_active) {
-                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                       first_deopt_part, max_deopt_part, start);
                                     deopt_kill = -1;
                                 }
@@ -5880,7 +6820,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     // Load may #PF: emit CMP before committing prior FlagDeopt or overwriting R_PF/R_AF.
                     emit_int(alu_in, insn_reads(next));
                     if (deopt_active) {
-                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                           first_deopt_part, max_deopt_part, start);
                         deopt_kill = -1;
                     }
@@ -5896,7 +6836,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     }
                 } else {
                     if (deopt_active) {
-                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                           first_deopt_part, max_deopt_part, start);
                         deopt_kill = -1;
                     }
@@ -5909,8 +6849,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     emit_int(alu_in, insn_reads(next));
                 }
                 insn_arm[i + 1] = NULL;
-                stats.op_insns[OP_JCC]++;
-                stats.insns++;
+                BLD->op_insns[OP_JCC]++;
+                BLD->insns++;
                 emit_branch_cond_target(next->target, i + 1, x86_to_arm_cc[next->cc]);
                 if (cmp_jcc_deopt) {
                     deopt_cur = jcc_deopt;
@@ -5939,8 +6879,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     emit_int(alu_in, peel_hdr_flive);
                 }
                 insn_arm[i + 1] = NULL;
-                stats.op_insns[OP_JCC]++;
-                stats.insns++;
+                BLD->op_insns[OP_JCC]++;
+                BLD->insns++;
                 tr_track_update(in);
                 tr_track_update(next);
                 tr_alignment_update(in);
@@ -5962,14 +6902,14 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     src_r = S0;
                 }
                 if (deopt_active) {
-                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                       first_deopt_part, max_deopt_part, start);
                     deopt_kill = -1;
                 }
                 emit_parity_branch_from(src_r, next->cc, next->target, i + 1, list);
                 insn_arm[i + 1] = NULL;
-                stats.op_insns[OP_JCC]++;
-                stats.insns++;
+                BLD->op_insns[OP_JCC]++;
+                BLD->insns++;
                 tr_track_update(in);
                 tr_track_update(next);
                 tr_alignment_update(in);
@@ -5986,8 +6926,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 tr_emit_parity_from_reg(S0, alu_in->rm, next->cc == 11);
                 gpr_write(next->rm, 1, next->high_rm, S0);
                 insn_arm[i + 1] = NULL;
-                stats.op_insns[OP_SETCC]++;
-                stats.insns++;
+                BLD->op_insns[OP_SETCC]++;
+                BLD->insns++;
                 tr_track_update(in);
                 tr_track_update(next);
                 tr_alignment_update(in);
@@ -6012,8 +6952,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 pend_count + incdec_exit_count + 16 < MAX_PENDING) {
                 add_imm(sf, is_dec, 0, in->rm, in->rm, 1);
                 insn_arm[i + 1] = NULL;
-                stats.op_insns[OP_JCC]++;
-                stats.insns++;
+                BLD->op_insns[OP_JCC]++;
+                BLD->insns++;
                 incdec_exits[incdec_exit_count].cbz_site = tr_cc;
                 incdec_exits[incdec_exit_count].target = next->target;
                 incdec_exits[incdec_exit_count].target_idx = forward_target_idx(next->target, i + 1);
@@ -6032,8 +6972,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             if (next->cc == 5 && tlive == 0 && flive != 0) {
                 add_imm(sf, is_dec, 0, in->rm, in->rm, 1);
                 insn_arm[i + 1] = NULL;
-                stats.op_insns[OP_JCC]++;
-                stats.insns++;
+                BLD->op_insns[OP_JCC]++;
+                BLD->insns++;
                 emit_branch_cbz_target(next->target, i + 1, 1, sf, in->rm);
                 movimm(S0, 0x4);
                 rmif(S0, 0, 0xD);
@@ -6079,7 +7019,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         extr(sf, in->rm, in->rm, in->reg, sh_bits - sh_n);
                 }
                 if (deopt_active) {
-                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                       first_deopt_part, max_deopt_part, start);
                     deopt_kill = -1;
                 }
@@ -6089,8 +7029,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 }
                 gpr_write(next->rm, 1, next->high_rm, S3);
                 insn_arm[i + 1] = NULL;
-                stats.op_insns[OP_SETCC]++;
-                stats.insns++;
+                BLD->op_insns[OP_SETCC]++;
+                BLD->insns++;
                 byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
                 byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, next);
                 tr_track_update(in);
@@ -6124,8 +7064,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 }
                 if (fused) {
                     insn_arm[i + 1] = NULL;
-                    stats.op_insns[OP_JCC]++;
-                    stats.insns++;
+                    BLD->op_insns[OP_JCC]++;
+                    BLD->insns++;
                     tr_track_update(in);
                     tr_track_update(next);
                     tr_alignment_update(in);
@@ -6140,14 +7080,14 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 if (live_after[i + 1] == 0) {
                     tr_emit_bt_bit_to_s3(in);
                     if (deopt_active) {
-                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                           first_deopt_part, max_deopt_part, start);
                         deopt_kill = -1;
                     }
                     add_reg(next->sz == 8, 0, 0, next->rm, next->rm, S3, 0);
                     insn_arm[i + 1] = NULL;
-                    stats.op_insns[OP_ALU]++;
-                    stats.insns++;
+                    BLD->op_insns[OP_ALU]++;
+                    BLD->insns++;
                     tr_track_update(in);
                     tr_track_update(next);
                     tr_alignment_update(in);
@@ -6161,7 +7101,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 if (tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
                     arch_live_after[i + 1] == 0 && next->rm < 16 &&
                     deopt_cnt + d_slots <= 255u &&
-                    flag_deopt_used[cur_part] + d_slots <= first_deopt_part + max_deopt_part &&
+                    deopt_used[cur_part] + d_slots <= first_deopt_part + max_deopt_part &&
                     (u32)(tr_cc - start) < 65000u) {
                     FlagDeopt bt_deopt;
                     memset(&bt_deopt, 0, sizeof bt_deopt);
@@ -6175,7 +7115,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     if (bkill >= i + 2 && !bsaf) {
                         tr_emit_bt_bit_to_s3(in);
                         if (deopt_active) {
-                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                               first_deopt_part, max_deopt_part, start);
                             deopt_kill = -1;
                         }
@@ -6188,8 +7128,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         deopt_kill = bkill;
                         deopt_active = true;
                         insn_arm[i + 1] = NULL;
-                        stats.op_insns[OP_ALU]++;
-                        stats.insns++;
+                        BLD->op_insns[OP_ALU]++;
+                        BLD->insns++;
                         tr_track_update(in);
                         tr_track_update(next);
                         tr_alignment_update(in);
@@ -6202,13 +7142,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 }
                 if (deopt_active && i == deopt_kill) {
                     tr_emit_bt_bit_to_s3(in);
-                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                       first_deopt_part, max_deopt_part, start);
                     deopt_kill = -1;
                     tr_emit_adc0_with_s3_flags(next->sz, next->rm, live_after[i + 1]);
                     insn_arm[i + 1] = NULL;
-                    stats.op_insns[OP_ALU]++;
-                    stats.insns++;
+                    BLD->op_insns[OP_ALU]++;
+                    BLD->insns++;
                     tr_track_update(in);
                     tr_track_update(next);
                     tr_alignment_update(in);
@@ -6233,8 +7173,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     emit_branch_cond_target(next2->target, i + 2, 1); // NE
                     insn_arm[i + 1] = NULL;
                     insn_arm[i + 2] = NULL;
-                    stats.op_insns[OP_JCC] += 2;
-                    stats.insns += 2;
+                    BLD->op_insns[OP_JCC] += 2;
+                    BLD->insns += 2;
                     tr_track_update(in);
                     tr_track_update(next);
                     tr_track_update(next2);
@@ -6253,8 +7193,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     emit_branch_cond_target(next2->target, i + 2, next2->cc == 4 ? 0 : 1); // EQ / NE
                     insn_arm[i + 1] = NULL;
                     insn_arm[i + 2] = NULL;
-                    stats.op_insns[OP_JCC] += 2;
-                    stats.insns += 2;
+                    BLD->op_insns[OP_JCC] += 2;
+                    BLD->insns += 2;
                     tr_track_update(in);
                     tr_track_update(next);
                     tr_track_update(next2);
@@ -6297,8 +7237,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         }
                     }
                     insn_arm[i + 1] = NULL;
-                    stats.op_insns[next->op & 127]++;
-                    stats.insns++;
+                    BLD->op_insns[next->op & 127]++;
+                    BLD->insns++;
                     tr_track_update(in);
                     tr_track_update(next);
                     tr_alignment_update(in);
@@ -6339,8 +7279,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     tr_sse_mark_neon_used();
                     for (int k = 1; k < sha_n; k++) {
                         insn_arm[i + k] = NULL;
-                        stats.op_insns[list[i + k].op & 127]++;
-                        stats.insns++;
+                        BLD->op_insns[list[i + k].op & 127]++;
+                        BLD->insns++;
                     }
                     for (int k = 0; k < sha_n; k++) {
                         byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, &list[i + k]);
@@ -6359,8 +7299,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     insn_arm[i + 1] = NULL;
                     insn_arm[i + 2] = NULL;
                     for (int k = 1; k < 3; k++) {
-                        stats.op_insns[list[i + k].op & 127]++;
-                        stats.insns++;
+                        BLD->op_insns[list[i + k].op & 127]++;
+                        BLD->insns++;
                     }
                     for (int k = 0; k < 3; k++) {
                         byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, &list[i + k]);
@@ -6384,7 +7324,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 bool mmx_room = !tr_no_flag_deopt && !cfg.all_flags_live &&
                                 (!mmx_deopt_active || i == mmx_deopt_kill) &&
                                 deopt_cnt + mmx_slots <= 255u &&
-                                flag_deopt_used[cur_part] + mmx_slots <= first_deopt_part + max_deopt_part &&
+                                deopt_used[cur_part] + mmx_slots <= first_deopt_part + max_deopt_part &&
                                 (u32)(tr_cc - start) < 65000u;
                 if (!single && !run_done && tr_insn_is_mmx_op(in, &w_mm) && w_mm >= 0) {
                     if (i + 1 < span_end && list[i + 1].rm_reg &&
@@ -6417,13 +7357,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 if (defer_mmx)
                     tr_mmx_set_defer_store(false);
                 if (mmx_deopt_active && i >= mmx_deopt_kill) {
-                    commit_deopt_slot(&mmx_deopt_active, &mmx_deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                    commit_deopt_slot(&mmx_deopt_active, &mmx_deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                       first_deopt_part, max_deopt_part, start);
                     mmx_deopt_kill = -1;
                 }
                 if (emit_p1_mmx_guard &&
                     deopt_cnt + 2u <= 255u &&
-                    flag_deopt_used[cur_part] + 2u <= first_deopt_part + max_deopt_part) {
+                    deopt_used[cur_part] + 2u <= first_deopt_part + max_deopt_part) {
                     u32 p1_hi = (u32)(tr_cc - start);
                     if (p1_hi > p1_guard_lo && p1_hi <= 65535u) {
                         FlagDeopt fd = {
@@ -6432,7 +7372,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             .op = FDEOPT_MMX_SPILL,
                             .dst = (u8)peel_mmx_loop_spill_mm,
                         };
-                        flag_deopt[flag_deopt_used[cur_part]++] = fd;
+                        BLD->deopt_out[deopt_used[cur_part]++] = fd;
                         deopt_cnt++;
                     }
                 }
@@ -6506,9 +7446,11 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         logic_reg(1, 0, 0, S1, S1, S0);
                         u32 *slow2 = tr_cc;
                         cbz(1, 1, S1, 0); // mode-changing CR4 bit -> monitor view/shadow switch
+                        u32 *moved = emit_code_moved();
                         ldst(0, 8, in->rm, a);
                         u32 *done = tr_cc;
                         b_rel(0);
+                        *moved |= ((u32)(tr_cc - moved) & 0x7ffff) << 5;
                         *slow1 |= ((u32)(tr_cc - slow1) & 0x7ffff) << 5;
                         *slow2 |= ((u32)(tr_cc - slow2) & 0x7ffff) << 5;
                         emit_monitor_op(in);
@@ -6565,11 +7507,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         ubfx(1, S1, S1, 12, 40); // compare PML4 frame bits 51:12
                         u32 *slow = tr_cc;
                         cbz(1, 1, S1, 0);        // cbnz -> different address space, take SVC_MOV_CR_WRITE
+                        u32 *moved = emit_code_moved();
                         ubfx(1, S0, in->rm, 0, 63); // clear CR3_NOFLUSH bit 63, preserve PCID bits 11:0
                         ldst(0, 8, S0, a);
                         u32 *done = tr_cc;
                         b_rel(0);
                         *slow |= ((u32)(tr_cc - slow) & 0x7ffff) << 5;
+                        *moved |= ((u32)(tr_cc - moved) & 0x7ffff) << 5;
                         emit_monitor_op(in);
                         *done |= (u32)(tr_cc - done) & 0x3ffffff;
                         break;
@@ -6733,11 +7677,12 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     if (in->to_reg) {
                         int hit = stk_cache_find(in->base, (i32)in->disp, in->sz);
                         if (hit >= 0) {
+                            stk_cache_used(map_out, hit);
                             int src_r = stk_cache[hit].gpr_alias >= 0 ? stk_cache[hit].gpr_alias : stk_cache[hit].mirror_reg;
                             if (!(in->sz == 8 && in->reg == src_r))
                                 mov_reg(in->sz == 8, in->reg, src_r);
                             stk_cache_kill_gpr(in->reg);
-                            if (in->reg != in->base) {
+                            if (in->reg != in->base) { // known since then in either case; what came before is marked already
                                 if (stk_cache[hit].valid)
                                     stk_cache[hit].gpr_alias = (int8_t)in->reg;
                                 else
@@ -6793,6 +7738,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     u8 slot_sz = (in->op == OP_MOVSX) ? in->srcsz : in->sz;
                     int hit = stk_cache_find(in->base, (i32)in->disp, slot_sz);
                     if (hit >= 0) {
+                        stk_cache_used(map_out, hit);
                         int src_r = stk_cache[hit].gpr_alias >= 0 ? stk_cache[hit].gpr_alias : stk_cache[hit].mirror_reg;
                         Insn tmp = *in;
                         tmp.memop = false;
@@ -6806,6 +7752,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                            !in->high_reg && (in->to_reg || in->sub == ALU_CMP || in->sub == ALU_TEST)) {
                     int hit = stk_cache_find(in->base, (i32)in->disp, in->sz);
                     if (hit >= 0) {
+                        stk_cache_used(map_out, hit);
                         int src_r = stk_cache[hit].gpr_alias >= 0 ? stk_cache[hit].gpr_alias : stk_cache[hit].mirror_reg;
                         Insn tmp = *in;
                         tmp.memop = false;
@@ -6824,6 +7771,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     u8 slot_sz = in->sz;
                     int hit = stk_cache_find(in->base, (i32)in->disp, slot_sz);
                     if (hit >= 0) {
+                        stk_cache_used(map_out, hit);
                         int cached_r = stk_cache[hit].gpr_alias >= 0 ? stk_cache[hit].gpr_alias : stk_cache[hit].mirror_reg;
                         if (in->op == OP_INCDEC) {
                             Addr wa = addr_prepare(in, slot_sz);
@@ -6860,8 +7808,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         emit_rmw_coalesced = true;
                         for (int k = 1; k < rcnt; k++) {
                             insn_arm[i + k] = NULL;
-                            stats.op_insns[list[i + k].op & 127]++;
-                            stats.insns++;
+                            BLD->op_insns[list[i + k].op & 127]++;
+                            BLD->insns++;
                         }
                         for (int k = 0; k < rcnt; k++) {
                             byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, &list[i + k]);
@@ -6889,8 +7837,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     eff_live != 0 && eff_live != F_Z &&
                     i + 1 < span_end && list[i + 1].op == OP_JCC && list[i + 1].cc == 5 &&
                     deopt_cnt + need_slots <= 255u &&
-                    flag_deopt_used[cur_part] + need_slots <= first_deopt_part + max_deopt_part &&
-                    pc_map_used[cur_part] + 1u < first_map_part + max_pcmap_part &&
+                    deopt_used[cur_part] + need_slots <= first_deopt_part + max_deopt_part &&
+                    map_used[cur_part] + 1u < first_map_part + max_pcmap_part &&
                     (u32)(tr_cc - start) < 65000u) {
                     const Insn *jcc = &list[i + 1];
                     u8 taken_live = tgt_idx[i + 1] >= 0 ? live_before[tgt_idx[i + 1]] : ext_tgt_live[i + 1];
@@ -6899,7 +7847,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         if (kill2 >= i + 2) {
                             emit_int(in, F_Z);
                             if (deopt_active) {
-                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                   first_deopt_part, max_deopt_part, start);
                                 deopt_kill = -1;
                             }
@@ -6908,8 +7856,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             tr_alignment_update(in);
                             stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
                             insn_arm[i + 1] = NULL;
-                            stats.op_insns[OP_JCC]++;
-                            stats.insns++;
+                            BLD->op_insns[OP_JCC]++;
+                            BLD->insns++;
                             emit_branch_cond_target(jcc->target, i + 1, 1);
                             memset(&deopt_cur, 0, sizeof deopt_cur);
                             deopt_cur.op = FDEOPT_CONST_EQ;
@@ -6938,8 +7886,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                        (!in->no_index && in->index == list[i + 1].rm))) &&
                     (list[i + 1].sz == 4 || list[i + 1].sz == 8) &&
                     deopt_cnt + need_slots <= 255u &&
-                    flag_deopt_used[cur_part] + need_slots <= first_deopt_part + max_deopt_part &&
-                    pc_map_used[cur_part] + 1u < first_map_part + max_pcmap_part &&
+                    deopt_used[cur_part] + need_slots <= first_deopt_part + max_deopt_part &&
+                    map_used[cur_part] + 1u < first_map_part + max_pcmap_part &&
                     (u32)(tr_cc - start) < 65000u) {
                     const Insn *next_inc = &list[i + 1];
                     FlagDeopt inc_deopt;
@@ -6950,7 +7898,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         if (inc_kill >= i + 2 && !inc_saf) {
                             emit_int(in, 0);
                             if (deopt_active) {
-                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                                   first_deopt_part, max_deopt_part, start);
                                 deopt_kill = -1;
                             }
@@ -6959,8 +7907,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             tr_alignment_update(in);
                             stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
                             insn_arm[i + 1] = NULL;
-                            stats.op_insns[OP_INCDEC]++;
-                            stats.insns++;
+                            BLD->op_insns[OP_INCDEC]++;
+                            BLD->insns++;
                             emit_int(next_inc, 0);
                             if (inc_spf)
                                 mov_reg(inc_deopt.sz == 8, R_PF, next_inc->rm);
@@ -7000,7 +7948,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     int sep_kill = -1;
                     bool sep_ok = tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
                                   deopt_cnt + need_slots <= 255u &&
-                                  flag_deopt_used[cur_part] + need_slots <= first_deopt_part + max_deopt_part &&
+                                  deopt_used[cur_part] + need_slots <= first_deopt_part + max_deopt_part &&
                                   (u32)(tr_cc - start) < 65000u &&
                                   build_cmp_test_deopt(in, &sep_deopt, &sep_mem_save) && !sep_mem_save &&
                                   !(sep_deopt.dst < 16 && insn_may_write_gpr(mid, sep_deopt.dst)) &&
@@ -7019,7 +7967,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     if (sep_kill > i) {
                         emit_int(in, jreads);
                         if (deopt_active) {
-                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                               first_deopt_part, max_deopt_part, start);
                             deopt_kill = -1;
                         }
@@ -7037,7 +7985,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 if (tr_precise_flags && !tr_no_flag_deopt && !single && !cfg.all_flags_live && !run_done &&
                     (!deopt_active || i == deopt_kill) && eff_live != 0 &&
                     deopt_cnt + need_slots <= 255u &&
-                    flag_deopt_used[cur_part] + need_slots <= first_deopt_part + max_deopt_part &&
+                    deopt_used[cur_part] + need_slots <= first_deopt_part + max_deopt_part &&
                     (u32)(tr_cc - start) < 65000u &&
                     can_defer_flag_insn(in, &next_deopt)) {
                     bool pf_res = (next_deopt.flags & (FDEOPT_F_MEMVAL | FDEOPT_F_OLD_PF)) != 0 ||
@@ -7055,7 +8003,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     int nd_dst_gpr = (in->op == OP_ALU && in->to_reg) ? in->reg : in->rm;
                     int nd_src_gpr = (in->op == OP_ALU && in->to_reg) ? in->rm : in->reg;
                     if (!in->memop && deopt_active) {
-                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                           first_deopt_part, max_deopt_part, start);
                         deopt_kill = -1;
                     }
@@ -7074,7 +8022,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         mov_reg(next_deopt.sz == 8, R_AF, nd_src_gpr);
                     emit_int(in, 0);
                     if (deopt_active) {
-                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                                           first_deopt_part, max_deopt_part, start);
                         deopt_kill = -1;
                     }
@@ -7116,13 +8064,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
     check_non_adj:;
         if (deopt_active && i >= deopt_kill) {
-            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                               first_deopt_part, max_deopt_part, start);
             deopt_kill = -1;
         }
         if (mmx_deopt_active && i >= mmx_deopt_kill &&
             !(ph_kind == 1 && i == ph_hi && peel_mmx_loop_spill_mm >= 0)) {
-            commit_deopt_slot(&mmx_deopt_active, &mmx_deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+            commit_deopt_slot(&mmx_deopt_active, &mmx_deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                               first_deopt_part, max_deopt_part, start);
             mmx_deopt_kill = -1;
         }
@@ -7246,7 +8194,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             }
         }
         if (mmx_deopt_active) {
-            commit_deopt_slot(&mmx_deopt_active, &mmx_deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+            commit_deopt_slot(&mmx_deopt_active, &mmx_deopt_cur, &deopt_cnt, &deopt_used[cur_part],
                               first_deopt_part, max_deopt_part, start);
             mmx_deopt_kill = -1;
         }
@@ -7256,13 +8204,73 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     tr_peel_loop_rip = 0;
     tr_peel_phase_lo = 0;
     tr_zext32_cur = 0;
-    u32 *tail = tr_cc;
     if (last_arm)
-        stats.op_words[last_op & 127] += (u64)(tr_cc - last_arm);
+        BLD->op_words[last_op & 127] += (u64)(tr_cc - last_arm);
+    if (outside) {
+        if (BLD->gave_up)
+            return leave_it();
+        for (int i = 0; i < pend_count; i++) // looked at below
+            if (binds(key, page, pend[i].target))
+                map_prefetch(key, pend[i].target);
+        sum_reads(res.frames[0], rip);
+        u64 asked = tr_timing ? mach_absolute_time() : 0;
+        const u64 have = tr_near.have;
+        BLD->locked = BLD->lock(BLD->lock_who);
+        BLD->busy = !BLD->locked;
+        BLD->outside = false;
+        tr_near.from = NULL;
+        if (tr_timing) {
+            locked_at = mach_absolute_time();
+            t0 += locked_at - asked;
+        }
+        u32 deopts_left = first_deopt_part + max_deopt_part - flag_deopt_used[cur_part];
+        if (!BLD->locked || !still_true(key, view, cr3, cpl, rip, res.frames[0], have) || deopt_cnt > deopts_left)
+            return leave_it();
+        if (stopped_at)
+            has_entry((u32)key, cpl, stopped_at); // now with a row of its own, for the last exit to go to
+        u32 *to = move_in(start);
+        const i64 by = (i64)to - (i64)start;
+#define MOVED(p) ((p) = (p) ? (u32 *)((i64)(p) + by) : NULL)
+        MOVED(tr_cc);
+        for (int i = 0; i < count; i++)
+            MOVED(insn_arm[i]);
+        for (int i = 0; i < pend_count; i++)
+            MOVED(pend[i].site);
+        for (int i = 0; i < l1_miss_count; i++) {
+            MOVED(l1_miss[i].cbz_rip);
+            MOVED(l1_miss[i].cbz0);
+            MOVED(l1_miss[i].cbz_base);
+            MOVED(l1_miss[i].cbnz_tag);
+            MOVED(l1_miss[i].cbnz_recheck);
+            MOVED(l1_miss[i].br_site);
+        }
+        for (int i = 0; i < stack_run_count; i++) {
+            MOVED(stack_runs[i].branch_site);
+            MOVED(stack_runs[i].resume_at);
+        }
+        for (int i = 0; i < incdec_exit_count; i++)
+            MOVED(incdec_exits[i].cbz_site);
+        for (int i = 0; i < peel_stk_reload_count; i++) {
+            MOVED(peel_stk_reloads[i].cbz_site);
+            MOVED(peel_stk_reloads[i].ret_site);
+        }
+#undef MOVED
+        start = to;
+        BLD->own = false;
+        const u32 rows = map_used[cur_part] - map0;
+        map0 = pc_map_used[cur_part];
+        memcpy(pc_map + map0, BLD->own_map, rows * sizeof(PcMap));
+        map_out = pc_map;
+        map_used = pc_map_used;
+        map_used[cur_part] += rows;
+        deopt0 = flag_deopt_used[cur_part];
+        memcpy(flag_deopt + deopt0, BLD->own_deopts, deopt_cnt * sizeof(FlagDeopt));
+        flag_deopt_used[cur_part] += deopt_cnt;
+    }
+    u32 *tail = tr_cc;
     if (fallthrough_end) {
-        u32 fhit = (!single && !insn_is_terminator(last)) ? map_find(key, last->next) : 0;
-        HostBlock *fhb = (fhit && !hblocks[fhit - 1].dead && hblocks[fhit - 1].view == (u32)key &&
-                          (!IS_KEY_PFN_USER(key) || (hblocks[fhit - 1].rip & ~0xfffULL) == page)) ? &hblocks[fhit - 1] : NULL;
+        u32 fhit = !single && !insn_is_terminator(last) && binds(key, page, last->next) ? map_find(key, last->next) : 0;
+        HostBlock *fhb = fhit && !hblocks[fhit - 1].dead ? &hblocks[fhit - 1] : NULL;
         u32 *fdst = fhb ? (cc_base + fhb->entry_word) : NULL;
         i64 fd = fdst ? (fdst - tr_cc) : 0;
         if (fdst && fd >= -(1 << 25) && fd < (1 << 25)) {
@@ -7276,6 +8284,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 svc(SVC_DIRECT);
                 stub_lit(last->next);
             }
+        } else if (!single && leaves_shared_page(key, page, last->next)) {
+            emit_lookup_tail(last->next);
         } else {
             svc(SVC_DIRECT);
             stub_lit(last->next);
@@ -7307,10 +8317,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         b_rel((int)(peel_stk_reloads[r].ret_site - tr_cc));
     }
     for (int i = 0; i < pend_count; i++) {
-        if (!single) {
+        if (!single && binds(key, page, pend[i].target)) {
             u32 phit = map_find(key, pend[i].target);
-            if (phit && !hblocks[phit - 1].dead && hblocks[phit - 1].view == (u32)key &&
-                (!IS_KEY_PFN_USER(key) || (hblocks[phit - 1].rip & ~0xfffULL) == page)) {
+            if (phit && !hblocks[phit - 1].dead) {
                 HostBlock *phb = &hblocks[phit - 1];
                 u32 *pdst = cc_base + phb->entry_word;
                 i64 pd = pdst - pend[i].site;
@@ -7354,6 +8363,11 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             }
         }
         u32 *stub = tr_cc;
+        if (!single && leaves_shared_page(key, page, pend[i].target)) {
+            emit_lookup_tail(pend[i].target);
+            fix(pend[i].site, pend[i].form, stub);
+            continue;
+        }
         svc(pend[i].kind);
         stub_lit(pend[i].target);
         if (pend[i].kind == SVC_JCC)
@@ -7384,13 +8398,19 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         tr_zext32_cur = 0;
         for (int m = 0; m < stack_runs[k].len; m++) {
             const Insn *sin = &list[stack_runs[k].start_idx + m];
-            pc_map[pc_map_used[cur_part]].arm_word = (u16)(tr_cc - start);
-            pc_map[pc_map_used[cur_part]].rip_off = (u16)(sin->rip - rip);
-            pc_map_used[cur_part]++;
+            map_out[map_used[cur_part]].arm_word = (u16)(tr_cc - start);
+            map_out[map_used[cur_part]].rip_off = (u16)(sin->rip - rip) | PCMAP_NOT_BACK; // the block may count on slots after the run, and the marks for that are in its own line
+            map_used[cur_part]++;
             emit_int(sin, 0);
         }
         b_rel((int)(stack_runs[k].resume_at - tr_cc));
     }
+    for (int i = 0; i < count; i++)
+        if (touches_x87(&list[i])) {
+            for (u32 r = map0; r < map_used[cur_part]; r++)
+                map_out[r].rip_off |= PCMAP_NOT_BACK;
+            break;
+        }
     compile_inputs_finish();
     (void)tail;
 
@@ -7398,7 +8418,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     bool i386_user = tr_compat && cpl == 3;
     if (i386_user)
         stats.i386_blocks++;
-    if (tr_timing && res.frames[0] != ~0ULL && res.frames[0] < cfg.ram_size) {
+    if (tr_timing && tr_count_again && res.frames[0] != ~0ULL && res.frames[0] < cfg.ram_size) {
         bool found = false;
         for (int part = 0; part < 2 && !found; part++) {
             u32 it = frame_head[part][res.frames[0] >> 12];
@@ -7436,8 +8456,11 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     hb->avx = tr_has_avx;
     hb->first_word = *start;
     hb->on_frame = hb->on_page = hb->on_view = true;
-    if (!single && !no_reuse_block)
-        remember_reads(hb, rip);
+    if (!single && !no_reuse_block) {
+        if (!outside && hb->frame[1] == ~0ULL)
+            sum_reads(hb->frame[0], rip);
+        remember_reads(hb);
+    }
     link_block(idx);
     BlockEntry *be = &block_table[cur_part ? BLOCK_TABLE_PART2 + (idx - BLOCK_BASE(1)) : idx];
     be->rip = rip;
@@ -7445,12 +8468,17 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     be->arm_off = (u32)(start - cc_base);
     be->arm_words = (u32)(tr_cc - start);
     be->map_off = map0;
-    be->map_count = pc_map_used[cur_part] - map0;
+    be->map_count = map_used[cur_part] - map0;
     be->pad = deopt_cnt ? ((deopt0 << 8) | (deopt_cnt & 0xFFu)) : 0u;
+    if (cfg.priv)
+        block_at_note((u32 *)(cfg.priv + OFF_BLOCK_AT), idx - BLOCK_BASE(cur_part), idx > BLOCK_BASE(cur_part) ? be[-1].arm_off + be[-1].arm_words : cur_part ? CC_PART2_WORD : 0,
+                      be->arm_off + be->arm_words);
     if (!single) {
         map_insert((int)hb->view, rip, idx + 1);
         hb->registered = true;
     }
+    for (int k = 0; k < ret_count; k++)
+        map_insert_ret((int)hb->view, list[ret_at[k]].rip, idx + 1);
     __sync_synchronize();
     __atomic_store_n(&ctx_ptr->block_count, hblock_count[0], __ATOMIC_RELEASE);
     __atomic_store_n(&ctx_ptr->block_count_private, hblock_count[1], __ATOMIC_RELEASE);
@@ -7458,13 +8486,19 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     sys_icache_invalidate(start, (u8 *)tr_cc - (u8 *)start);
     code_published();
     stats.blocks++;
+    stats.insns += BLD->insns;
     stats.words += tr_cc - start;
     stats.exit_words += (u64)(tr_cc - tail);
     res.arm = tr_cc_va(start);
+    res.made = true;
     res.key = key;
     res.page1 = (res.frames[1] != ~0ULL) ? page1_va : 0;
-    if (tr_timing)
-        stats.translate_ns += mach_absolute_time() - t0;
+    if (tr_timing) {
+        u64 now = mach_absolute_time();
+        stats.translate_ns += now - t0;
+        if (locked_at)
+            stats.publish_ns += now - locked_at;
+    }
     return res;
 }
 
@@ -7583,6 +8617,7 @@ static void emit_monitor_op(const Insn *in) {
             break;
         }
         case OP_RDMSR:
+            movimm(S0, in->next - in->rip); // one of them sleeps, and goes on behind itself
             svc(SVC_RDMSR);
             break;
         case OP_WRMSR: {
@@ -7954,7 +8989,7 @@ static void emit_monitor_op(const Insn *in) {
                     if (done3) *done3 |= (u32)(tr_cc - done3) & 0x3ffffff;
                     break;
                 }
-                movimm(S0, (u64)in->sub | (in->pop_seg ? (u64)in->sz << 8 : 0));
+                movimm(S0, (u64)in->sub | (in->pop_seg ? (u64)in->sz << 8 : 0) | (in->sub == 2 ? (in->next - in->rip) << 16 : 0)); // ss: and how long the instruction is
                 svc(SVC_MOV_SEG_WRITE);
             }
             break;
@@ -8031,7 +9066,7 @@ static void emit_monitor_op(const Insn *in) {
                 add_imm(1, 0, 0, AD, S0, (u32)end_off);
                 E(0xF8000800u | AD << 5 | S1);
             }
-            u32 *fast = is_xsave ? 0 : emit_fx_inline(is_save, in->sz == 8);
+            u32 *fast = is_xsave || tr_step ? 0 : emit_fx_inline(is_save, in->sz == 8);
             svc(in->op == OP_FXSAVE ? SVC_FXSAVE : in->op == OP_FXRSTOR ? SVC_FXRSTOR : in->op == OP_XSAVE ? SVC_XSAVE : SVC_XRSTOR);
             if (fast)
                 *fast |= (u32)(tr_cc - fast) & 0x3ffffff;
@@ -8103,8 +9138,13 @@ void tr_init(const TrConfig *config) {
     const char *l1_env = getenv("VAG_L1_LOOKUP");
     tr_no_l1_lookup = !(l1_env && l1_env[0] == '1');
     tr_no_inline_hash = getenv("VAG_NO_INLINE_HASH") && getenv("VAG_NO_INLINE_HASH")[0] == '1';
+    tr_no_fwd_kernel = getenv("VAG_FWD_KERNEL") && getenv("VAG_FWD_KERNEL")[0] == '0';
     tr_no_fwd_dag = getenv("VAG_FWD_DAG") && getenv("VAG_FWD_DAG")[0] == '0';
     tr_no_flag_deopt = getenv("VAG_FLAG_DEOPT") && getenv("VAG_FLAG_DEOPT")[0] == '0';
+    tr_no_stack_moves = getenv("VAG_STACK_MOVES") && getenv("VAG_STACK_MOVES")[0] == '0';
+    tr_no_string_look = getenv("VAG_STRING_LOOK") && getenv("VAG_STRING_LOOK")[0] == '0';
+    tr_no_turned_loops = getenv("VAG_TURN_LOOPS") && getenv("VAG_TURN_LOOPS")[0] == '0';
+    tr_no_byte_bits = getenv("VAG_BYTE_BITS") && getenv("VAG_BYTE_BITS")[0] == '0';
     const char *no_afp = getenv("LC_HVDBT_NO_AFP");
     tr_no_afp = (no_afp && strcmp(no_afp, "1") == 0);
     const char *no_ymm_cache = getenv("LC_HVDBT_NO_YMM_CACHE");
@@ -8130,36 +9170,56 @@ void tr_init(const TrConfig *config) {
     free(hblock_entry_words);
     hblock_entry_words = calloc(BLOCKS_MAX + BLOCKS_MAX_1, sizeof(u32));
     last_tr_block = NULL;
-    free(shared_hash_views);
     shared_hash_views = NULL;
     stats.invalidation_membership_enabled = cfg.invalidation_membership;
     stats.invalidation_membership_reliable = 0;
     stats.invalidation_membership_bytes = 0;
     if (cfg.invalidation_membership) {
-        shared_hash_views = calloc(BLOCKS_MAX, sizeof(*shared_hash_views));
+        shared_hash_views = cfg.priv ? (u64 (*)[MAX_VIEWS / 64])(cfg.priv + OFF_HASH_VIEWS) : NULL;
         stats.invalidation_membership_reliable = shared_hash_views != NULL;
         stats.invalidation_membership_bytes = shared_hash_views ? BLOCKS_MAX * sizeof(*shared_hash_views) : 0;
         if (!shared_hash_views)
             stats.invalidation_membership_tracking_failures++;
     }
-    block_map = calloc(MAP_SIZE, sizeof(MapEntry));
+    // The monitor fills the views' tables too, except beside the per-vCPU L1 tables, which it doesn't know about.
+    const char *no_fill = getenv("VAG_HASH_FILL");
+    const char *no_tails = getenv("VAG_EARLY_TAILS");
+    tr_no_early_tails = no_tails && no_tails[0] == '0';
+    const char *no_ret = getenv("VAG_RET_POINTS");
+    tr_no_ret_points = no_ret && no_ret[0] == '0';
+    const char *no_outside = getenv("VAG_OUTSIDE");
+    tr_no_outside = no_outside && no_outside[0] == '0';
+    const char *again = getenv("VAG_COUNT_AGAIN");
+    tr_count_again = again && again[0] == '1';
+    ctx_ptr->hash_fill = shared_hash_views && cfg.share_user_pfn && tr_no_l1_lookup && !(no_fill && no_fill[0] == '0');
+    // Room for about twice the blocks and return points both parts can hold.
+    map_row_bits = 18;
+    while (map_row_bits < 21 && (u64)MAP_ROW << map_row_bits < (cc_limit[0] + cc_limit[1]) / 100)
+        map_row_bits++;
+    free(block_map);
+    block_map = calloc((size_t)MAP_ROW << map_row_bits, sizeof(MapEntry));
     frame_head[0] = calloc(cfg.ram_size >> 12, sizeof(u32));
     frame_head[1] = calloc(cfg.ram_size >> 12, sizeof(u32));
     free(frame_first_cr3);
     frame_first_cr3_count = cfg.ram_size >> 12;
     frame_first_cr3 = cfg.share_user_pfn && frame_first_cr3_count ? calloc(frame_first_cr3_count, sizeof(u32)) : NULL;
     dead_slots = calloc(DEAD_SLOTS, sizeof(u32));
-    read_copies = mmap(NULL, READ_COPY_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    ret_entries[0] = ret_entries[1] = 0;
+    arc4random_buf(read_key, sizeof read_key);
     page_head[0] = calloc(PAGE_HEADS, sizeof(u32));
     page_head[1] = calloc(PAGE_HEADS, sizeof(u32));
 }
 
 static inline u32 crc32c64(u64 v);
-static bool shared_hash_insert(u32 key, u64 rip, u64 arm) {
+static u64 *hash_table(int view);
+static inline SharedHashEntry *shared_hash_slot(u32 key, u64 rip) {
+    return (SharedHashEntry *)(cfg.priv + OFF_SHARED_HASH) + (crc32c64(rip ^ ((u64)key << 40)) & (u32)(SHARED_HASH_ENTRIES - 1));
+}
+static bool shared_hash_insert(u32 key, u64 rip, u64 arm, u32 idx) {
     if (!cfg.priv || !(key & KEY_DOMAIN) || !arm)
         return false;
     SharedHashEntry *t = (SharedHashEntry *)(cfg.priv + OFF_SHARED_HASH);
-    u32 h = crc32c64(rip ^ ((u64)key << 40)) & (u32)(SHARED_HASH_ENTRIES - 1);
+    u32 h = (u32)(shared_hash_slot(key, rip) - t);
     u32 tomb = ~0u;
     for (u32 n = 0; n < SHARED_HASH_ENTRIES; n++, h = (h + 1) & (u32)(SHARED_HASH_ENTRIES - 1)) {
         u64 erip = t[h].rip;
@@ -8169,7 +9229,7 @@ static bool shared_hash_insert(u32 key, u64 rip, u64 arm) {
                 __atomic_store_n(&t[h].seq, s + 1ULL, __ATOMIC_RELAXED);
                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
                 __atomic_store_n(&t[h].arm, arm, __ATOMIC_RELAXED);
-                __atomic_store_n(&t[h].seq, s + 2ULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&t[h].seq, (u64)idx << 32 | (u32)(s + 2), __ATOMIC_RELEASE);
             }
             return true;
         }
@@ -8191,23 +9251,43 @@ static bool shared_hash_insert(u32 key, u64 rip, u64 arm) {
             __atomic_store_n(&t[h].arm, arm, __ATOMIC_RELAXED);
             __atomic_store_n(&t[h].key, key, __ATOMIC_RELAXED);
             __atomic_store_n(&t[h].rip, rip, __ATOMIC_RELEASE);
-            __atomic_store_n(&t[h].seq, s + 2ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&t[h].seq, (u64)idx << 32 | (u32)(s + 2), __ATOMIC_RELEASE);
             return true;
         }
     }
     return false;
 }
 
-TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single) {
+static void translation_for(bool compat, bool has_avx) {
     fetch_cache_reset();
     tr_compat = compat; // the asking vCPU's: ctx_ptr is the first vCPU's, whatever it is running
     tr_has_avx = has_avx;
     tr_x87_resident = compat && (tr_x87_mode >= X87_MODE_BALANCED) && !tr_no_x87_res;
     tr_fpcr_merges_scalar = !tr_no_afp && ctx_ptr->fpcr_merges_scalar != 0;
+}
+
+// A new block of a shared domain is found by every view, and by the monitor.
+static void list_shared(const TrResult *r, int cpl, u64 rip, bool single) {
+    if ((r->key & KEY_DOMAIN) && cpl == 3 && !r->unprotected && !r->unguarded)
+        stats.shared_blocks++;
+    if (!single && (r->key & KEY_DOMAIN) && !r->unprotected && !r->unguarded && !r->fetch_fault_va && r->arm) {
+        // do_translate leaves the block it returns in last_tr_block.
+        if (last_tr_block && last_tr_block->rip == rip && (int)last_tr_block->view == r->key &&
+            shared_hash_insert((u32)r->key, rip, r->arm, (u32)(last_tr_block - hblocks)))
+            last_tr_block->in_shared_hash = true;
+    }
+}
+
+TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single) {
+    translation_for(compat, has_avx);
     if (view > view_high)
         view_high = view;
+    if (!single) // whatever the answer, it is put there
+        __builtin_prefetch(hash_table(view) + view_hash_first(rip) * 2, 1);
     int key = block_key(view, cr3, cpl, rip, single);
     if (!single) {
+        if (key & KEY_DOMAIN)
+            __builtin_prefetch(shared_hash_slot((u32)key, rip), 1);
         u32 hit = map_find(key, rip);
         int hit_key = key;
         // A PFN-shared candidate whose first instruction straddled a 4 KiB boundary was demoted to `view`.
@@ -8227,21 +9307,50 @@ TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx
             r.page1 = hblocks[hit - 1].frame[1] != ~0ULL ? hblocks[hit - 1].page1 : 0;
             r.key = hit_key;
             if ((hit_key & KEY_DOMAIN) && !last_tr_block->in_shared_hash) {
-                if (shared_hash_insert((u32)hit_key, rip, r.arm))
+                if (shared_hash_insert((u32)hit_key, rip, r.arm, hit - 1))
                     last_tr_block->in_shared_hash = true;
             }
             return r;
         }
     }
     TrResult r = do_translate(key, view, cr3, cpl, rip, single);
-    if ((r.key & KEY_DOMAIN) && cpl == 3 && !r.unprotected)
-        stats.shared_blocks++;
-    if (!single && (r.key & KEY_DOMAIN) && !r.unprotected && !r.fetch_fault_va && r.arm) {
-        if (shared_hash_insert((u32)r.key, rip, r.arm) && last_tr_block &&
-            last_tr_block->rip == rip && (int)last_tr_block->view == r.key)
-            last_tr_block->in_shared_hash = true;
-    }
+    list_shared(&r, cpl, rip, single);
     return r;
+}
+
+TrResult tr_translate_outside(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single, bool (*lock)(void *), void *who) {
+    int key;
+    TrResult r = {0};
+    BLD->locked = BLD->busy = BLD->gave_up = false;
+    if (!single && !tr_no_outside) {
+        translation_for(compat, has_avx);
+        __builtin_prefetch(hash_table(view) + view_hash_first(rip) * 2, 1);
+        BLD->outside = true;
+        if (wants_new_block(view, cr3, cpl, rip, &key)) {
+            if (key & KEY_DOMAIN)
+                __builtin_prefetch(shared_hash_slot((u32)key, rip), 1);
+            BLD->lock = lock;
+            BLD->lock_who = who;
+            r = do_translate(key, view, cr3, cpl, rip, false);
+            if (!BLD->gave_up) {
+                stats.outside++;
+                list_shared(&r, cpl, rip, false);
+                return r;
+            }
+            if (BLD->locked)
+                stats.outside_again++;
+        }
+        BLD->outside = false;
+    }
+    r = (TrResult){0};
+    r.busy = BLD->busy || (!BLD->locked && !lock(who));
+    if (r.busy)
+        return r;
+    if (tr_needs_flush()) {
+        r.retry = true;
+        return r;
+    }
+    return tr_translate(view, cr3, cpl, compat, has_avx, rip, single);
 }
 
 // The block holding a code cache word. Blocks only grow upward, so the table is sorted.
@@ -8258,6 +9367,25 @@ static HostBlock *block_at(u32 word) {
             hi = mid;
     }
     return lo != first ? &hblocks[lo - 1] : 0;
+}
+
+// The same through the index that the monitor uses too, which only a translator without an engine around it doesn't have.
+static HostBlock *block_by_index(u32 word) {
+    if (!cfg.priv || (last_tr_block && last_tr_block->entry_word == word))
+        return block_at(word);
+    int part = word >= CC_PART2_WORD;
+    u32 row = block_at_row(block_table + (part ? BLOCK_TABLE_PART2 : 0), (const u32 *)(cfg.priv + OFF_BLOCK_AT), hblock_count[part], word);
+    return row < hblock_count[part] ? &hblocks[BLOCK_BASE(part) + row] : 0;
+}
+#define block_at block_by_index
+
+// The same for a word that is entered with this rip: the block's own start, or one of its return points.
+static HostBlock *entered_at(u32 word, u64 rip) {
+    HostBlock *hb = block_at(word);
+    if (!hb || hb->entry_word == word)
+        return hb;
+    u32 it = map_find((int)hb->view, rip);
+    return it && hblocks[it - 1].entry_word == word ? &hblocks[it - 1] : hb;
 }
 
 // A cross-key transfer cannot bind permanently to one view's ARM target. Give
@@ -8315,7 +9443,7 @@ void tr_link(uint64_t site, int kind, uint64_t arm, int key, uint64_t target) {
     // A link is forever, so it may only join blocks of one domain: a chain from shared code into one view's code would be wrong in the next.
     // PFN-shared user blocks only share guaranteed mappings within a single 4 KiB page; cross-page transfers use tr_lookup_tail.
     HostBlock *from = block_at((u32)(s - cc_base));
-    HostBlock *to = block_at((u32)(cc_host(arm) - cc_base));
+    HostBlock *to = block_at((u32)(cc_host(arm) - cc_base)); // the block or return point just translated: last_tr_block
     u32 was = *s;
     bool valid_site = (kind == SVC_CALL)
                           ? ((was & 0xFC000000u) == 0x94000000u)
@@ -8374,20 +9502,18 @@ static inline u32 crc32c64(u64 v) {
     return c;
 }
 
-static inline u32 view_hash_slot(u64 rip) {
-    return (u32)(rip ^ (rip >> 16)) & (HASH_ENTRIES - 1);
-}
-
 // A lookup ends at an empty slot, in the stub and in the monitor, so a table must always have some. It is only a cache of the block map: when it fills, start again.
-static u32 hash_slots_used[MAX_VIEWS];
+static ViewHashState *hash_state(int view) { return (ViewHashState *)(cfg.priv + OFF_HASH_STATE) + view; }
+static u32 hash_slots_used(int view) { return __atomic_load_n(&hash_state(view)->used, __ATOMIC_RELAXED); }
+static void hash_slots_reset(int view) { __atomic_store_n(&hash_state(view)->used, 0u, __ATOMIC_RELAXED); }
 static bool hash_has_part1[MAX_VIEWS];
 
-// Keys only: another vCPU may be reading a slot. Release-zeroing every key followed by a seq_cst fence
-// ensures concurrent readers' post-load key re-check observes 0 before any subsequent arm overwrite.
+// Another vCPU may be reading an entry, so each goes in one store: key and value of one entry are never seen from two.
 static void hash_empty(int view) {
     u64 *t = hash_table(view);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     for (u32 i = 0; i < HASH_ENTRIES; i++)
-        __atomic_store_n(&t[i * 2], 0ULL, __ATOMIC_RELEASE);
+        __asm__ volatile("stp xzr, xzr, [%0]" : : "r"(&t[i * 2]) : "memory");
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     hash_has_part1[view] = false;
 }
@@ -8401,14 +9527,14 @@ static void membership_track(int view, u64 rip, u64 arm) {
     if (view < 0 || view >= MAX_VIEWS || arm < base || ((arm - base) & 3) != 0 || (arm - base) / 4 > UINT32_MAX)
         goto uncertain;
     u32 word = (u32)((arm - base) / 4);
-    HostBlock *hb = block_at(word);
+    HostBlock *hb = entered_at(word, rip);
     if (!hb || hb->entry_word != word || hb->rip != rip || hb->dead || !hb->registered)
         goto uncertain;
     if (hb->view & KEY_DOMAIN) {
         u64 idx = (u64)(hb - hblocks);
         if (idx >= BLOCKS_MAX)
             goto uncertain;
-        shared_hash_views[idx][view / 64] |= 1ULL << (view % 64);
+        __atomic_fetch_or(&shared_hash_views[idx][view / 64], 1ULL << (view % 64), __ATOMIC_SEQ_CST);
         stats.invalidation_membership_inserts++;
     }
     return;
@@ -8422,12 +9548,15 @@ static void membership_clear_all(void) {
         u32 n = hblock_count[0] < BLOCKS_MAX ? hblock_count[0] : (u32)BLOCKS_MAX;
         if (n)
             memset(shared_hash_views, 0, (size_t)n * sizeof(*shared_hash_views));
+        if (ret_entries[0])
+            memset(shared_hash_views + BLOCKS_MAX - ret_entries[0], 0, (size_t)ret_entries[0] * sizeof(*shared_hash_views));
         stats.invalidation_membership_reliable = 1; // Every hash is empty; future insertions can be tracked from scratch.
     }
 }
 
 static void l1_cache_invalidate_rip(u64 rip);
 static void l1_cache_clear_all_vcpus(void);
+static void hash_remove_other(int view, u64 rip, u64 arm);
 
 void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
     if (cfg.invalidation_membership) {
@@ -8435,42 +9564,20 @@ void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
         __atomic_thread_fence(__ATOMIC_RELEASE); // Publish membership before an existing-key value as well as a new key.
     }
     u64 *t = hash_table(view);
-    if (hash_slots_used[view] >= HASH_ENTRIES / 4 * 3) {
+    if (hash_slots_used(view) >= HASH_FULL) {
+        // The monitor may be putting an entry in, past slots that empty now, where no removal would find it: it takes it out again on seeing this.
+        __atomic_fetch_add(&hash_state(view)->epoch, 1u, __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         hash_empty(view);
         l1_cache_clear_all_vcpus();
-        hash_slots_used[view] = 0;
+        hash_slots_reset(view);
         stats.hash_refills++;
     }
     if (arm >= PRIV_VA + OFF_CC2)
         hash_has_part1[view] = true;
-    u32 h = view_hash_slot(rip);
-    u32 tombstone = ~0u;
-    for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
-        u64 key = t[h * 2];
-        if (key == rip) {
-            if (t[h * 2 + 1] != arm) {
-                __atomic_store_n(&t[h * 2], 1ULL, __ATOMIC_RELEASE);
-                __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                l1_cache_invalidate_rip(rip);
-                __atomic_store_n(&t[h * 2 + 1], arm, __ATOMIC_RELAXED);
-                __atomic_store_n(&t[h * 2], rip, __ATOMIC_RELEASE);
-            }
-            return;
-        }
-        if (key == 1 && tombstone == ~0u)
-            tombstone = h; // not yet: rip may be further on, and two entries for it would outlive a kill
-        if (key == 0) {
-            if (tombstone != ~0u) {
-                h = tombstone;
-                __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            } else {
-                hash_slots_used[view]++;
-            }
-            __atomic_store_n(&t[h * 2 + 1], arm, __ATOMIC_RELAXED);
-            __atomic_store_n(&t[h * 2], rip, __ATOMIC_RELEASE);
-            return;
-        }
-    }
+    if (!tr_no_l1_lookup) // a new value can't be seen until the L1 entries with the old one are gone
+        hash_remove_other(view, rip, arm);
+    view_hash_put(t, hash_state(view), rip, arm, true);
 }
 
 static void l1_cache_invalidate_rip(u64 rip) {
@@ -8504,38 +9611,45 @@ static void l1_cache_clear_all_vcpus(void) {
     }
 }
 
-static void hash_remove(int view, u64 rip) {
+// Takes rip out of a view's table: all of it, or only what leads to arm, or only what does not. On to the empty slot, as two writers can have put it in twice.
+// Returns the probes made; removed counts the entries.
+enum { HASH_ANY, HASH_ONLY, HASH_OTHER };
+static inline u64 hash_take(int view, u64 rip, int which, u64 arm, u64 *removed) {
     u64 *t = hash_table(view);
-    u32 h = view_hash_slot(rip);
+    u32 h = view_hash_first(rip);
+    u64 probes = 0;
     for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
-        u64 key = t[h * 2];
+        u64 key = __atomic_load_n(&t[h * 2], __ATOMIC_ACQUIRE);
+        probes++;
         if (key == 0)
-            return;
-        if (key == rip) {
-            __atomic_store_n(&t[h * 2], 1ULL, __ATOMIC_RELEASE); // tombstone: nonzero and never a valid target of a lookup that matters
+            break;
+        u64 had = __atomic_load_n(&t[h * 2 + 1], __ATOMIC_RELAXED);
+        if (key == rip && (which == HASH_ANY || (had == arm) == (which == HASH_ONLY))) {
+            if (!view_hash_exchange(&t[h * 2], rip, had, 1, 0)) { // removed: the key isn't 0, so probes go on past it, and there is no address to go to
+                h = (h - 1) & (HASH_ENTRIES - 1); // the monitor changed it in between: look at it again
+                n--;
+                continue;
+            }
             l1_cache_invalidate_rip(rip);
-            return;
+            ++*removed;
         }
     }
+    return probes;
+}
+
+static void hash_remove(int view, u64 rip) {
+    u64 removed = 0;
+    hash_take(view, rip, HASH_ANY, 0, &removed);
+}
+
+static void hash_remove_other(int view, u64 rip, u64 arm) {
+    u64 removed = 0;
+    hash_take(view, rip, HASH_OTHER, arm, &removed);
 }
 
 // The disabled path continues to use hash_remove unchanged, with no per-probe profiling branch.
 static void hash_remove_profiled(int view, u64 rip) {
-    u64 *t = hash_table(view);
-    u32 h = view_hash_slot(rip);
-    u64 probes = 0, removed = 0;
-    for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
-        u64 key = t[h * 2];
-        probes++;
-        if (key == 0)
-            break;
-        if (key == rip) {
-            __atomic_store_n(&t[h * 2], 1ULL, __ATOMIC_RELEASE);
-            l1_cache_invalidate_rip(rip);
-            removed = 1;
-            break;
-        }
-    }
+    u64 removed = 0, probes = hash_take(view, rip, HASH_ANY, 0, &removed);
     stats.invalidation_hash_view_visits++;
     stats.invalidation_hash_probes += probes;
     stats.invalidation_hash_removals += removed;
@@ -8543,23 +9657,7 @@ static void hash_remove_profiled(int view, u64 rip) {
 
 // Conservative bits can outlive a hash entry or view. Never remove a different block that now has the same RIP.
 static void hash_remove_entry(int view, u64 rip, u64 arm, bool sample) {
-    u64 *t = hash_table(view);
-    u32 h = view_hash_slot(rip);
-    u64 probes = 0, removed = 0;
-    for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
-        u64 key = t[h * 2];
-        probes++;
-        if (!key)
-            break;
-        if (key == rip) {
-            if (t[h * 2 + 1] == arm) {
-                __atomic_store_n(&t[h * 2], 1ULL, __ATOMIC_RELEASE);
-                l1_cache_invalidate_rip(rip);
-                removed = 1;
-            }
-            break;
-        }
-    }
+    u64 removed = 0, probes = hash_take(view, rip, HASH_ONLY, arm, &removed);
     stats.invalidation_membership_view_visits++;
     stats.invalidation_membership_stale_visits += !removed;
     stats.invalidation_membership_removals += removed;
@@ -8570,44 +9668,60 @@ static void hash_remove_entry(int view, u64 rip, u64 arm, bool sample) {
     }
 }
 
-static void invalidate_shared_hashes(u32 idx, bool sample) {
+static void shared_hash_remove(u32 idx) {
     HostBlock *hb = &hblocks[idx];
     hb->in_shared_hash = false;
-    if (cfg.priv && (hb->view & KEY_DOMAIN)) {
-        SharedHashEntry *st = (SharedHashEntry *)(cfg.priv + OFF_SHARED_HASH);
-        u32 sh = crc32c64(hb->rip ^ ((u64)hb->view << 40)) & (u32)(SHARED_HASH_ENTRIES - 1);
-        for (u32 n = 0; n < SHARED_HASH_ENTRIES; n++, sh = (sh + 1) & (u32)(SHARED_HASH_ENTRIES - 1)) {
-            u64 erip = st[sh].rip;
-            if (!erip)
-                break;
-            if (erip == hb->rip && st[sh].key == hb->view) {
-                u64 s = st[sh].seq;
-                __atomic_store_n(&st[sh].seq, s + 1ULL, __ATOMIC_RELAXED);
-                __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                __atomic_store_n(&st[sh].rip, 1ULL, __ATOMIC_RELEASE);
-                __atomic_store_n(&st[sh].seq, s + 2ULL, __ATOMIC_RELEASE);
-                break;
-            }
+    if (!cfg.priv)
+        return;
+    SharedHashEntry *st = (SharedHashEntry *)(cfg.priv + OFF_SHARED_HASH);
+    u32 sh = crc32c64(hb->rip ^ ((u64)hb->view << 40)) & (u32)(SHARED_HASH_ENTRIES - 1);
+    for (u32 n = 0; n < SHARED_HASH_ENTRIES; n++, sh = (sh + 1) & (u32)(SHARED_HASH_ENTRIES - 1)) {
+        u64 erip = st[sh].rip;
+        if (!erip)
+            break;
+        if (erip == hb->rip && st[sh].key == hb->view) {
+            u64 s = st[sh].seq;
+            __atomic_store_n(&st[sh].seq, s + 1ULL, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            __atomic_store_n(&st[sh].rip, 1ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&st[sh].seq, (s & ~0xffffffffULL) | (u32)(s + 2), __ATOMIC_RELEASE);
+            break;
         }
     }
+}
+
+// After shared_hash_remove. The monitor sets a block's bit, puts its entry in, and then looks whether the block is still in OFF_SHARED_HASH and the bit still
+// set. So with a full barrier here, either it sees that this block has gone and takes the entry out itself, or the bit and the entry are there to see.
+static void invalidate_view_hashes(u32 idx, bool sample) {
+    HostBlock *hb = &hblocks[idx];
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (cfg.invalidation_membership && stats.invalidation_membership_reliable && idx < BLOCKS_MAX) {
         for (u32 group = 0; group < MAX_VIEWS / 64; group++) {
-            u64 bits = shared_hash_views[idx][group];
+            if (!__atomic_load_n(&shared_hash_views[idx][group], __ATOMIC_RELAXED))
+                continue;
+            u64 bits = __atomic_exchange_n(&shared_hash_views[idx][group], 0ULL, __ATOMIC_SEQ_CST);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             while (bits) {
                 u32 bit = (u32)__builtin_ctzll(bits);
                 bits &= bits - 1;
                 hash_remove_entry((int)(group * 64 + bit), hb->rip, tr_cc_va(cc_base + hb->entry_word), sample);
             }
         }
-    } else {
-        if (cfg.invalidation_membership)
-            stats.invalidation_membership_full_scans++;
-        for (int view = 0; view <= view_high; view++) {
-            if (sample)
-                hash_remove_profiled(view, hb->rip);
-            else
-                hash_remove(view, hb->rip);
-        }
+        return;
+    }
+    if (cfg.invalidation_membership)
+        stats.invalidation_membership_full_scans++;
+    if (shared_hash_views && idx < BLOCKS_MAX)
+        for (u32 group = 0; group < MAX_VIEWS / 64; group++)
+            __atomic_store_n(&shared_hash_views[idx][group], 0ULL, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (int view = 0; view < MAX_VIEWS; view++) { // not only up to view_high: the monitor may have filled one the translator hasn't seen
+        if (!hash_slots_used(view))
+            continue;
+        if (sample)
+            hash_remove_profiled(view, hb->rip);
+        else
+            hash_remove(view, hb->rip);
     }
 }
 
@@ -8616,33 +9730,31 @@ static void kill_block(u32 idx) {
     if (hb->dead)
         return;
     bool sample = cfg.profile_invalidations && (++stats.invalidation_profiled_kills & 255) == 0;
+    bool shared = (hb->view & KEY_DOMAIN) != 0;
     if (sample) {
         stats.invalidation_sampled_kills++;
-        stats.invalidation_sampled_shared += (hb->view & KEY_DOMAIN) != 0;
+        stats.invalidation_sampled_shared += shared;
     }
     hb->dead = true;
+    u64 fanout_ns = 0;
     if (hb->registered) {
+        u64 began = sample ? mach_absolute_time() : 0;
+        map_remove(idx);
         if (sample) {
             stats.invalidation_sampled_registered++;
-            u64 began = mach_absolute_time();
-            map_remove((int)hb->view, hb->rip);
-            stats.invalidation_map_unlink_ns += invalidation_ns(mach_absolute_time() - began);
-            began = mach_absolute_time();
-            if (hb->view & KEY_DOMAIN)
-                invalidate_shared_hashes(idx, true);
-            else
-                hash_remove_profiled((int)hb->view, hb->rip);
-            stats.invalidation_hash_fanout_ns += invalidation_ns(mach_absolute_time() - began);
-        } else {
-            map_remove((int)hb->view, hb->rip);
-            if (hb->view & KEY_DOMAIN)
-                invalidate_shared_hashes(idx, false);
-            else
-                hash_remove((int)hb->view, hb->rip);
+            u64 now = mach_absolute_time();
+            stats.invalidation_map_unlink_ns += invalidation_ns(now - began);
+            began = now;
         }
+        if (shared)
+            shared_hash_remove(idx);
+        else if (sample)
+            hash_remove_profiled((int)hb->view, hb->rip);
+        else
+            hash_remove((int)hb->view, hb->rip);
+        if (sample)
+            fanout_ns = mach_absolute_time() - began;
     }
-    if (shared_hash_views && idx < BLOCKS_MAX)
-        memset(shared_hash_views[idx], 0, sizeof(*shared_hash_views));
     // Keep eager removal of every lookup to this entry and entry poisoning: SVC_DEAD starts with view_lookup,
     // and dead-block reuse can revive an entry. Conservative membership never makes lookup entries lazy.
     u32 *entry = cc_base + hb->entry_word;
@@ -8653,6 +9765,14 @@ static void kill_block(u32 idx) {
         stats.invalidation_icache_ns += invalidation_ns(mach_absolute_time() - began);
     } else
         sys_icache_invalidate(entry, 4);
+    if (hb->registered && shared) {
+        u64 began = sample ? mach_absolute_time() : 0;
+        invalidate_view_hashes(idx, sample);
+        if (sample)
+            fanout_ns += mach_absolute_time() - began;
+    }
+    if (sample && hb->registered)
+        stats.invalidation_hash_fanout_ns += invalidation_ns(fanout_ns);
     stats.invalidated++;
     if (hb->read_bytes)
         dead_slots[dead_slot(hb->view, hb->rip)] = idx + 1;
@@ -8690,9 +9810,9 @@ int tr_invalidate_frame(uint64_t gpa, uint32_t why) {
 
 void tr_view_forget(int view) {
     fetch_cache_reset();
-    if (hash_slots_used[view] != 0) {
+    if (hash_slots_used(view) != 0) { // the monitor holds mon_lock over this call, so it isn't putting anything in
         hash_empty(view);
-        hash_slots_used[view] = 0;
+        hash_slots_reset(view);
         l1_cache_clear_all_vcpus();
     }
     stats.hash_forgets++;
@@ -8763,9 +9883,9 @@ void tr_view_drop(int view) {
         }
     }
     view_head[view] = 0;
-    if (hash_slots_used[view] != 0) {
+    if (hash_slots_used(view) != 0) {
         memset(hash_table(view), 0, HASH_BYTES);
-        hash_slots_used[view] = 0;
+        hash_slots_reset(view);
         l1_cache_clear_all_vcpus();
     }
     hash_has_part1[view] = false;
@@ -8869,26 +9989,15 @@ void tr_flush_parked(bool everything) {
     if (everything) {
         memset(frame_head[0], 0, (cfg.ram_size >> 12) * sizeof(u32));
         memset(page_head[0], 0, PAGE_HEADS * sizeof(u32));
-        memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
-        map_live = map_dead = 0;
-        memset(view_head, 0, sizeof view_head);
-    } else {
-        // Every live registered Part 1 block belongs to an active view's view_head list.
-        // Walking view_head[0..view_high] skips dropped views and dead Part 1 blocks.
-        for (int v = 0; v <= view_high; v++) {
-            for (u32 it = view_head[v]; it; it = hblocks[it - 1].next_in_view) {
-                HostBlock *hb = &hblocks[it - 1];
-                if (!hb->dead && hb->registered)
-                    map_remove((int)hb->view, hb->rip);
-            }
-            view_head[v] = 0;
-        }
-    }
+        memset(block_map, 0, ((size_t)MAP_ROW << map_row_bits) * sizeof(MapEntry));
+    } else
+        map_drop_private();
+    memset(view_head, 0, sizeof view_head);
     flush_dead_slots(everything);
-    for (int v = 0; v <= view_high; v++) {
-        if (hash_slots_used[v] && (everything || hash_has_part1[v])) {
+    for (int v = 0; v < MAX_VIEWS; v++) { // not only up to view_high: the monitor may have filled one the translator hasn't seen
+        if (hash_slots_used(v) && (everything || hash_has_part1[v])) {
             memset(hash_table(v), 0, HASH_BYTES);
-            hash_slots_used[v] = 0;
+            hash_slots_reset(v);
             hash_has_part1[v] = false;
         }
     }
@@ -8918,25 +10027,201 @@ void tr_flush_parked(bool everything) {
         }
         cc_cursor[0] = cc_base;
     }
-    hblock_count[1] = 0;
+    hblock_count[1] = ret_entries[1] = 0;
     last_tr_block = NULL;
     pc_map_used[1] = (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap);
     flag_deopt_used[1] = (OFF_FLAG_DEOPT2 - OFF_FLAG_DEOPT) / sizeof(FlagDeopt);
-    read_copied[1] = READ_COPY_BYTES / 2;
     ctx_ptr->block_count_private = 0;
     if (everything) {
         stats.cache_resets++;
         if (frame_first_cr3)
             memset(frame_first_cr3, 0, frame_first_cr3_count * sizeof(u32));
-        hblock_count[0] = 0;
+        hblock_count[0] = ret_entries[0] = 0;
         pc_map_used[0] = 0;
         flag_deopt_used[0] = 0;
-        read_copied[0] = 1;
         ctx_ptr->block_count = 0;
         return;
     }
     stats.cache_private_resets++;
 }
 
-TrStats tr_stats(void) { return stats; }
+TrStats tr_stats(void) {
+    TrStats s = stats;
+#ifdef TR_PER_THREAD
+    pthread_mutex_lock(&works_lock);
+    for (u32 i = 0; i < works_count; i++) {
+        const TrBuild *b = (const TrBuild *)((const u8 *)works[i] + TR_WORK_BUILD);
+#else
+    for (int i = 0; i < 1; i++) {
+        const TrBuild *b = BLD;
+#endif
+        for (int op = 0; op < 128; op++) {
+            s.op_insns[op] += b->op_insns[op];
+            s.op_words[op] += b->op_words[op];
+        }
+    }
+#ifdef TR_PER_THREAD
+    pthread_mutex_unlock(&works_lock);
+#endif
+    return s;
+}
 
+#ifdef TR_PER_THREAD
+// ---- One state per thread ----
+// Kept for the next thread when one ends: vCPUs live as long as the VM, but others pass through here to say what a device wrote.
+#define TR_WORK_BYTES (TR_WORK_BUILD + sizeof(TrBuild))
+static pthread_once_t works_once = PTHREAD_ONCE_INIT;
+static pthread_key_t works_key;
+static TrWork *works_free[MAX_WORKS];
+static u32 works_free_count;
+static _Thread_local TrWork *work_of_thread;
+
+static void work_return(void *w) {
+    pthread_mutex_lock(&works_lock);
+    works_free[works_free_count++] = w;
+    pthread_mutex_unlock(&works_lock);
+}
+static void works_key_make(void) { pthread_key_create(&works_key, work_return); }
+
+static __attribute__((noinline)) TrWork *work_make(void) {
+    pthread_once(&works_once, works_key_make);
+    pthread_mutex_lock(&works_lock);
+    TrWork *w = works_free_count ? works_free[--works_free_count] : NULL;
+    pthread_mutex_unlock(&works_lock);
+    if (!w) {
+        w = mmap(NULL, TR_WORK_BYTES, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (w == MAP_FAILED)
+            abort();
+        TrWork *was = tr_w;
+        tr_w = w;
+        tr_ad_page = tr_near.page = tr_near.lo = ~0ULL;
+        tr_muldiv_hi_live = true;
+        stk_borrow_limit = LEG32_BORROW_SLOTS;
+        tr_sse_work_init();
+        tr_w = was;
+        pthread_mutex_lock(&works_lock);
+        if (works_count == MAX_WORKS)
+            abort(); // that many threads at once
+        works[works_count++] = w;
+        pthread_mutex_unlock(&works_lock);
+    }
+    pthread_setspecific(works_key, w);
+    return work_of_thread = w;
+}
+static inline TrWork *work_mine(void) {
+    TrWork *w = work_of_thread;
+    return __builtin_expect(w != NULL, 1) ? w : work_make();
+}
+TrWork *tr_work_here(void) { return work_mine(); } // for tests that look at what a build leaves behind, as in tr_cc
+
+#undef tr_init
+void tr_init(const TrConfig *config) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    tr_init_in(config);
+    tr_w = was;
+}
+#undef tr_set_walk_mode
+void tr_set_walk_mode(uint32_t flags) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    tr_set_walk_mode_in(flags);
+    tr_w = was;
+}
+#undef tr_guard
+void tr_guard(bool on, uint64_t next) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    tr_guard_in(on, next);
+    tr_w = was;
+}
+#undef tr_translate
+TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    TrResult r = tr_translate_in(view, cr3, cpl, compat, has_avx, rip, single);
+    tr_w = was;
+    return r;
+}
+#undef tr_translate_outside
+TrResult tr_translate_outside(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single, bool (*lock)(void *), void *who) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    TrResult r = tr_translate_outside_in(view, cr3, cpl, compat, has_avx, rip, single, lock, who);
+    tr_w = was;
+    return r;
+}
+#undef tr_link
+void tr_link(uint64_t site, int kind, uint64_t arm, int key, uint64_t target) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    tr_link_in(site, kind, arm, key, target);
+    tr_w = was;
+}
+#undef tr_hash_insert
+void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    tr_hash_insert_in(view, rip, arm);
+    tr_w = was;
+}
+#undef tr_invalidate_frame
+int tr_invalidate_frame(uint64_t gpa, uint32_t why) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    int r = tr_invalidate_frame_in(gpa, why);
+    tr_w = was;
+    return r;
+}
+#undef tr_invalidate_view_va
+int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, bool keeper) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    int r = tr_invalidate_view_va_in(view, va, why, unmoved, keeper);
+    tr_w = was;
+    return r;
+}
+#undef tr_invalidate_view_va_batch
+int tr_invalidate_view_va_batch(const uint64_t *vas, const uint64_t *metas, uint32_t count) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    int r = tr_invalidate_view_va_batch_in(vas, metas, count);
+    tr_w = was;
+    return r;
+}
+#undef tr_view_forget
+void tr_view_forget(int view) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    tr_view_forget_in(view);
+    tr_w = was;
+}
+#undef tr_view_drop
+void tr_view_drop(int view) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    tr_view_drop_in(view);
+    tr_w = was;
+}
+#undef tr_flush_all
+void tr_flush_all(void) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    tr_flush_all_in();
+    tr_w = was;
+}
+#undef tr_lookup_tail
+void tr_lookup_tail(uint64_t site, uint64_t target) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    tr_lookup_tail_in(site, target);
+    tr_w = was;
+}
+#undef tr_flush_parked
+void tr_flush_parked(bool everything) {
+    TrWork *mine = work_mine(), *was = tr_w; // the caller's register
+    tr_w = mine;
+    tr_flush_parked_in(everything);
+    tr_w = was;
+}
+#endif

@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "engine_abi.h"
+#include "block-at.h"
+#include "view-hash.h"
 #include "compat_segments.h"
 #include "monitor-code-fault.h"
 
@@ -22,6 +24,8 @@ void mon_fp_save(void *);
 void mon_fp_restore(void *);
 void mon_fp_save_all(void *);
 u64 mon_read_d28(void);
+void mon_vec_save(void *to);
+u32 mon_vec_back(const void *from);
 void mon_ymm_save(void *);
 void mon_ymm_restore(void *);
 void mon_x87_spill(void *);
@@ -60,6 +64,7 @@ void *memset(void *d, int v, unsigned long n) {
         *p++ = b;
     return d;
 }
+void bzero(void *d, unsigned long n) { memset(d, 0, n); } // clang calls it by itself where it compiles for size
 void *memcpy(void *d, const void *s, unsigned long n) {
     u8 *p = d;
     const u8 *q = s;
@@ -136,6 +141,16 @@ typedef struct {
     u8 cr4_osxsave;
 } CpuidCacheEntry;
 
+// Where in a block an interrupt or a page fault came in, and all that the block had in registers: see resume_note.
+#define RESUMES 16u
+typedef struct {
+    u64 rip, rflags, arm, entry, cr3, cr0, cr4;
+    u32 view, rgen, mxcsr, nzcv, word;
+    u64 x[31];
+    u8 v[32][16] __attribute__((aligned(16)));
+    u64 ymm_hi[8][2]; // of ymm8..15, the others' are in v16..v23
+} Resume;
+
 typedef struct {
     bool mon_resync, walk_any_tables, evicting, batch_tlbi, batch_tlbi_va, batch_tlbi_va_dirty, batch_inv, event_delivered, code_cache_reset;
     u32 zap_why, deliver_depth;
@@ -174,7 +189,7 @@ typedef struct {
     u64 pf_rip, pf_arm, pf_cr3;
     u32 pf_view, pf_rgen, irq_view, irq_rgen;
     u64 irq_rip, irq_arm, irq_cr3;
-    u64 last_x_va, last_x_gpa;
+    u64 last_x_va, last_x_gpa, last_x_slot;
     u64 hv_hc_va_cached;
     u64 hv_hc_gpa_cached;
     u32 hlt_poll_ticks;
@@ -203,7 +218,12 @@ typedef struct {
     u64 xsave_va_page, xsave_gpa_page, xsave_cr3, xsave_pt_seq;
     u32 xsave_uflag, xsave_writable;
     bool last_tr_single;
-    bool hw_bp_ok, hw_bp_active;
+    u32 bps, bps_on; // hardware breakpoints: usable, set
+    u32 age_turn; // see age_kept
+    const BlockEntry *at_block; // what rip_of_pc found last, or null
+    const PcMap *at_row;
+    u32 resumes_live; // a bit for each of resumes
+    Resume resumes[RESUMES];
     CpuidCacheEntry cpuid_cache[16];
     u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0, cpuid_lma;
     u8 fx_area[832] __attribute__((aligned(16))); // fxsave/xsave save formats, one at a time
@@ -234,9 +254,23 @@ typedef struct {
     bool deopt_synced;
     u64 deopt_synced_elr;
     u64 l1_gen;
+    u8 pt_kind; // what the last page-table store was, + 1: see note_pt_kind
+    u64 stimer_counter_offset, stimer_ns_offset; // the clock all the timers' deadlines were last worked out from
+    u32 rs_resets; // how often all of this vCPU's return stacks were started again: part of what rs_gen_seen holds, so that a view's own is looked at when this vCPU gets there
+    // Debug registers and the trap flag, see debug.c.
+    bool debug_on; // they are the monitor's business
+    u8 one, one_hits; // an instruction runs by itself: ONE_*, or 0; and the breakpoints on data it has met, a bit for each
+    u8 exec_on, watch_on, watch_set; // which of DR0-3 hold a breakpoint on code, on data; and which of the chip's watchpoints are on
+    u64 one_rip, one_at, one_end; // that instruction, and where its code is
+    u64 passed_rip; // this instruction's breakpoint has had its event, and it isn't known to be done
+    u64 ss_next; // the address behind a load of ss, which holds events back by one instruction
+    u64 exec_va[4]; // addresses with a breakpoint on code, or ~0. Other vCPUs read them
+    u64 exec_seen[4], exec_frame[4]; // what code_stop_prepare has done already: address, frame + 1,
+    u32 exec_gen[4]; // and by which list
 } MonCpu;
 _Static_assert(MAX_CONC_MIRRORS == MAX_VIEWS && POOL_SLAB_CAP == 32 && RMAP_SLAB_CAP == 128, "MonCpu slab/lock sizes");
 _Static_assert(sizeof(MonCpu) <= CTX_SLOT / 2, "the rest of the slot is the stack");
+_Static_assert(__builtin_offsetof(EngineCtx, rs_epoch_all) % 8 == 0 && __builtin_offsetof(EngineCtx, code_moves) == __builtin_offsetof(EngineCtx, rs_epoch_all) + 4, "counted up together");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx outgrew its slot");
 _Static_assert(OFF_MON_CPU + MAX_VCPUS * CTX_SLOT <= OFF_PT, "per-vCPU slots run past their region");
 _Static_assert(OFF_CTX + MAX_VCPUS * CTX_SLOT <= OFF_CTX_END, "contexts run past their region");
@@ -281,10 +315,34 @@ static u32 rmap2m_alloc_lock_word __attribute__((aligned(64)));
 static u64 l1_recycle_gen;
 static u32 split_cas_lock __attribute__((aligned(64)));
 static inline void hostcall(u64 code);
+
+// Debug registers and the trap flag: see debug.c
+#define DR6_BD      (1ULL << 13)
+#define DR6_BS      (1ULL << 14)
+#define DR6_FIXED_1 0xffff0ff0ULL
+#define DR7_GD      (1ULL << 13)
+#define DR7_FIXED_1 0x00000400ULL
+static void watch_note(u64 va, u32 n, bool write);
+static void watch_hit(void);
+static bool watch_abort(void);
+static bool watch_svc(u64 va, u32 n);
+static bool watch_free(u64 va, u32 n);
+static void run_one(u64 rip, u32 why);
+static void one_built(u64 arm);
+static void one_give_up(void);
+static u32 code_hits(u64 rip);
+static void code_break(u64 rip, u32 hits);
+static void code_stops_on(u64 rip, u64 gpa);
+static bool debug_needs_qemu(void);
+static bool debug_arm_or_qemu(void);
+static void debug_reset(void);
+static void go_on_at(u64 rip);
+static u64 translate_cached(u64 rip);
 static void inv_batch_flush(void);
 static void flush_pending_view_drops(void);
 _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d);
 #define smp (c0->vcpu_count > 1)
+#define ARM_NOP 0xD503201Fu
 
 typedef struct {
     u32 word;
@@ -320,13 +378,12 @@ static inline u32 rmap2m_lock_bucket(u32 fr2m) {
     return fr2m & (RMAP2M_LOCK_BUCKETS - 1u);
 }
 
-static inline void spin_seq_lock(u32 *word) {
-    u32 s = __atomic_load_n(word, __ATOMIC_RELAXED) & ~1u;
-    if (__builtin_expect(__atomic_compare_exchange_n(word, &s, s + 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1))
-        return;
+// Waiting is out of line: the way without it stays short, and a compiler profile taken while the Mac was busy (build.sh) doesn't think waiting is what the monitor is for.
+#define WAITING __attribute__((noinline, cold)) static
+WAITING void spin_seq_lock_wait(u32 *word) {
     u64 waiting_from = RSR(cntvct_el0), last_yield = waiting_from;
     for (u32 spins = 1;; spins++) {
-        s = __atomic_load_n(word, __ATOMIC_RELAXED);
+        u32 s = __atomic_load_n(word, __ATOMIC_RELAXED);
         if (!(s & 1u) &&
             __atomic_compare_exchange_n(word, &s, s + 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
             __atomic_fetch_add(&c0->stat_mon_wait, RSR(cntvct_el0) - waiting_from, __ATOMIC_RELAXED);
@@ -342,9 +399,35 @@ static inline void spin_seq_lock(u32 *word) {
         }
     }
 }
+static inline void spin_seq_lock(u32 *word) {
+    u32 s = __atomic_load_n(word, __ATOMIC_RELAXED) & ~1u;
+    if (__builtin_expect(!__atomic_compare_exchange_n(word, &s, s + 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+        spin_seq_lock_wait(word);
+}
 static inline void spin_seq_unlock(u32 *word) {
     u32 next_seq = __atomic_load_n(word, __ATOMIC_RELAXED) + 1u;
     __atomic_store_n(word, next_seq, __ATOMIC_RELEASE);
+}
+
+// Until whoever holds it now, if anyone does, has let go of it.
+WAITING void spin_seq_pass_wait(const u32 *word, u32 s) {
+    u64 waiting_from = RSR(cntvct_el0), last_yield = waiting_from;
+    for (u32 spins = 1; __atomic_load_n(word, __ATOMIC_ACQUIRE) == s; spins++) {
+        __asm__ volatile("yield");
+        if (!(spins & 0xFFF)) {
+            u64 now = RSR(cntvct_el0);
+            if (now - last_yield >= 12000) {
+                last_yield = now;
+                hostcall(HC_YIELD);
+            }
+        }
+    }
+    __atomic_fetch_add(&c0->stat_mon_wait, RSR(cntvct_el0) - waiting_from, __ATOMIC_RELAXED);
+}
+static inline void spin_seq_pass(const u32 *word) {
+    u32 s = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(s & 1u, 0))
+        spin_seq_pass_wait(word, s);
 }
 
 static inline void mirror_lock_acquire(u32 b) {
@@ -459,18 +542,7 @@ static inline void rmap2m_alloc_lock_release(void) {
     }
 }
 
-static inline void mon_read_lock(void) {
-    if (!smp || me->lock_depth)
-        return;
-    if (me->read_depth++)
-        return;
-    if (__builtin_expect(!(__atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) & 1u), 1)) {
-        // Dekker pair with mon_lock(): SEQ_CST store (STLR) + SEQ_CST load (LDAR) ordered on ARMv8.
-        __atomic_store_n(&me->read_active, 1u, __ATOMIC_SEQ_CST);
-        if (__builtin_expect(!(__atomic_load_n(&mon_lock_word, __ATOMIC_SEQ_CST) & 1u), 1))
-            return;
-        __atomic_store_n(&me->read_active, 0u, __ATOMIC_RELEASE);
-    }
+WAITING void mon_read_lock_wait(void) {
     u64 waiting_from = RSR(cntvct_el0), last_yield = waiting_from;
     for (u32 spins = 1;; spins++) {
         if (!(__atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) & 1u)) {
@@ -491,6 +563,20 @@ static inline void mon_read_lock(void) {
         }
     }
 }
+static inline void mon_read_lock(void) {
+    if (!smp || me->lock_depth)
+        return;
+    if (me->read_depth++)
+        return;
+    if (__builtin_expect(!(__atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) & 1u), 1)) {
+        // Dekker pair with mon_lock(): SEQ_CST store (STLR) + SEQ_CST load (LDAR) ordered on ARMv8.
+        __atomic_store_n(&me->read_active, 1u, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(!(__atomic_load_n(&mon_lock_word, __ATOMIC_SEQ_CST) & 1u), 1))
+            return;
+        __atomic_store_n(&me->read_active, 0u, __ATOMIC_RELEASE);
+    }
+    mon_read_lock_wait();
+}
 static inline void mon_read_unlock(void) {
     if (!smp || me->lock_depth)
         return;
@@ -498,35 +584,47 @@ static inline void mon_read_unlock(void) {
         __atomic_store_n(&me->read_active, 0u, __ATOMIC_RELEASE);
 }
 
-static inline void mon_lock(void) {
-    if (!smp || me->lock_depth++)
-        return;
-    if (me->read_depth)
-        stop(STOP_MONITOR_FAULT, 0, 0x10cd, me->read_depth, c->elr);
-    u64 waiting_from = 0, last_yield = 0;
-    // mon_lock_word is a TTAS writer seqlock: even = no exclusive writer, odd = writer active.
-    u32 s = __atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) & ~1u;
-    if (__builtin_expect(__atomic_compare_exchange_n(&mon_lock_word, &s, s + 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED), 1)) {
-        __atomic_store_n(&mon_lock_owner, cpu_index(), __ATOMIC_RELAXED);
-    } else {
-        waiting_from = last_yield = RSR(cntvct_el0);
-        for (u32 spins = 1;; spins++) {
-            s = __atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED);
-            if (!(s & 1u) &&
-                __atomic_compare_exchange_n(&mon_lock_word, &s, s + 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                __atomic_store_n(&mon_lock_owner, cpu_index(), __ATOMIC_RELAXED);
-                break;
-            }
-            __asm__ volatile("yield");
-            if (!(spins & 0xFFF)) {
-                u64 now = RSR(cntvct_el0);
-                if (now - last_yield >= 12000) {
-                    last_yield = now;
-                    hostcall(HC_YIELD);
-                }
+WAITING void mon_lock_wait(void) { // until no other holds it, and then it is ours
+    u64 last_yield = RSR(cntvct_el0);
+    for (u32 spins = 1;; spins++) {
+        u32 s = __atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED);
+        if (!(s & 1u) &&
+            __atomic_compare_exchange_n(&mon_lock_word, &s, s + 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+            return;
+        __asm__ volatile("yield");
+        if (!(spins & 0xFFF)) {
+            u64 now = RSR(cntvct_el0);
+            if (now - last_yield >= 12000) {
+                last_yield = now;
+                hostcall(HC_YIELD);
             }
         }
     }
+}
+WAITING void mon_lock_reader_wait(MonCpu *om) { // until that vCPU has stopped reading
+    u64 last_yield = RSR(cntvct_el0);
+    for (u32 spins = 1; __atomic_load_n(&om->read_active, __ATOMIC_ACQUIRE) != 0; spins++) {
+        __asm__ volatile("yield");
+        if (!(spins & 0xFFF)) {
+            u64 now = RSR(cntvct_el0);
+            if (now - last_yield >= 12000) {
+                last_yield = now;
+                hostcall(HC_YIELD);
+            }
+        }
+    }
+}
+__attribute__((noinline)) static void mon_lock_out(void) {
+    if (me->read_depth)
+        stop(STOP_MONITOR_FAULT, 0, 0x10cd, me->read_depth, c->elr);
+    u64 waiting_from = 0;
+    // mon_lock_word is a TTAS writer seqlock: even = no exclusive writer, odd = writer active.
+    u32 s = __atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) & ~1u;
+    if (__builtin_expect(!__atomic_compare_exchange_n(&mon_lock_word, &s, s + 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED), 0)) {
+        waiting_from = RSR(cntvct_el0);
+        mon_lock_wait();
+    }
+    __atomic_store_n(&mon_lock_owner, cpu_index(), __ATOMIC_RELAXED);
     if (!c->global_mon_lock) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         u32 my_cpu = cpu_index();
@@ -537,17 +635,8 @@ static inline void mon_lock(void) {
             MonCpu *om = (MonCpu *)(PRIV_VA + OFF_MON_CPU + (u64)cpu * CTX_SLOT);
             if (__builtin_expect(__atomic_load_n(&om->read_active, __ATOMIC_SEQ_CST) != 0, 0)) {
                 if (!waiting_from)
-                    waiting_from = last_yield = RSR(cntvct_el0);
-                for (u32 rspins = 1; __atomic_load_n(&om->read_active, __ATOMIC_ACQUIRE) != 0; rspins++) {
-                    __asm__ volatile("yield");
-                    if (!(rspins & 0xFFF)) {
-                        u64 now = RSR(cntvct_el0);
-                        if (now - last_yield >= 12000) {
-                            last_yield = now;
-                            hostcall(HC_YIELD);
-                        }
-                    }
-                }
+                    waiting_from = RSR(cntvct_el0);
+                mon_lock_reader_wait(om);
             }
         }
     }
@@ -557,13 +646,20 @@ static inline void mon_lock(void) {
     me->lock_from = now;
     me->lock_site = 0;
 }
+static inline void mon_lock(void) {
+    if (smp && !me->lock_depth++)
+        mon_lock_out();
+}
+// What a change to the tables has queued to be killed goes before the lock does. The marks for it are taken already, so another vCPU that changes the same mapping next finds none, and would go on with the
+// old code still there to be run.
 static inline void mon_unlock(void) {
+    if (smp && me->lock_depth == 1 && c->inv_count)
+        inv_batch_flush();
     if (smp && me->lock_depth && !--me->lock_depth) {
         __atomic_fetch_add(&c0->stat_mon_hold[me->lock_site], RSR(cntvct_el0) - me->lock_from, __ATOMIC_RELAXED);
+        c->stat_mon_locks[me->lock_site]++;
         u32 next_seq = __atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) + 1u;
         __atomic_store_n(&mon_lock_word, next_seq, __ATOMIC_RELEASE);
-        if (c->inv_count)
-            inv_batch_flush();
         if (me->pending_drop_count)
             flush_pending_view_drops();
     }
@@ -582,6 +678,8 @@ static inline void mon_unlock(void) {
 static inline void mon_unlock_all(void) {
     if (!smp)
         return;
+    if (c->inv_count)
+        inv_batch_flush();
     // Release any fine-grained locks strictly in reverse lock-hierarchy order (4 -> 3 -> 2 -> 1 -> 0).
     rmap2m_alloc_lock_release();
     rmap_alloc_lock_release();
@@ -598,14 +696,13 @@ static inline void mon_unlock_all(void) {
         me->lock_depth = 0;
         u32 next_seq = __atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) + 1u;
         __atomic_store_n(&mon_lock_word, next_seq, __ATOMIC_RELEASE);
-        if (c->inv_count)
-            inv_batch_flush();
         if (me->pending_drop_count)
             flush_pending_view_drops();
     }
 }
 // Bumped when blocks die, so that every other vCPU drops its return stacks at its next way out of the monitor, which any x86 serialising event or interrupt passes through.
-static u32 rs_epoch_shared __attribute__((aligned(64)));
+typedef u64 __attribute__((may_alias)) u64_alias;
+#define rs_epoch_shared (c0->rs_epoch_all)
 // Monotonic sequence bumped on every page-table mutation or view/shadow drop so handle_data_abort can reuse its unlocked x86_walk safely.
 static u64 pt_write_seq;
 
@@ -685,8 +782,10 @@ typedef struct {
     u32 kern_pml4_idx[4];
     u32 kern_pml4_key[4]; // active CPL0 kernel PML4 domain keys for EL0 _stub_lookup_shared
     u32 shared_slot_gen, kern_pml4_gen, rs_gen, shared_pt_epoch;
+    u32 keys_gen; // goes up whenever keys are taken from the view
     u64 asid_id; // 8-bit-ASID hosts: generation | ASID, 0 before the first switch in (asid_switch)
     u32 stale_pin;
+    u64 program, freed; // which program ran here, 0 if unknown, and when the number was given up last: see view_number
 } View;
 static View views[MAX_VIEWS];
 static u32 view_count;
@@ -1240,6 +1339,8 @@ static inline Walk x86_walk(u64 cr3, u64 va, u32 access, bool set_ad) {
 // Guest memory through the walker, for frames and descriptor tables. Returns false on a fault.
 static bool guest_read(u64 va, void *out, u32 n, u32 access) {
     u8 *o = out;
+    if (__builtin_expect(me->one, 0) && !(access & 16))
+        watch_note(va, n, false);
     while (n) {
         Walk w = x86_walk(c->cr3, va, access, true);
         if (!w.ok || !is_ram(w.gpa))
@@ -1256,6 +1357,8 @@ static bool guest_read(u64 va, void *out, u32 n, u32 access) {
 }
 static bool guest_write(u64 va, const void *in, u32 n, u32 access) {
     const u8 *o = in;
+    if (__builtin_expect(me->one, 0))
+        watch_note(va, n, true);
     while (n) {
         Walk w = x86_walk(c->cr3, va, access | 2, true);
         if (!w.ok || !is_ram(w.gpa))
@@ -1593,22 +1696,11 @@ static BlockEntry *find_block(u64 pc) {
         (pc >= PRIV_VA + OFF_STUBS2 && pc < PRIV_VA + OFF_STUBS2 + STUBS_RESERVED_BYTES))
         return 0;
     u32 word = (u32)((pc - cc) >> 2);
-    BlockEntry *t = (BlockEntry *)PRIV(OFF_BLOCKS);
     bool private_part = word >= CC_PART2_WORD; // two tables, each sorted
-    u64 first = private_part ? (OFF_BLOCKS2 - OFF_BLOCKS) / sizeof(BlockEntry) : 0,
-        lo = first,
-        hi = first + __atomic_load_n(private_part ? &c0->block_count_private : &c0->block_count, __ATOMIC_ACQUIRE);
-    while (lo < hi) {
-        u64 mid = (lo + hi) / 2;
-        if (t[mid].arm_off <= word)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    if (lo == first)
-        return 0;
-    BlockEntry *b = &t[lo - 1];
-    return word < b->arm_off + b->arm_words ? b : 0;
+    BlockEntry *t = (BlockEntry *)PRIV(private_part ? OFF_BLOCKS2 : OFF_BLOCKS);
+    u32 count = (u32)__atomic_load_n(private_part ? &c0->block_count_private : &c0->block_count, __ATOMIC_ACQUIRE);
+    u32 row = block_at_row(t, (const u32 *)PRIV(OFF_BLOCK_AT), count, word);
+    return row < count && word < t[row].arm_off + t[row].arm_words ? &t[row] : 0;
 }
 
 // x86 rip of the instruction containing pc. exact is set when pc is its first word.
@@ -1624,6 +1716,10 @@ static inline bool in_rep_stub(u64 pc) {
 static inline bool in_x87_stub(u64 pc) {
     u64 s = stubs_of(pc);
     return pc >= s + STUB_OFF_X87_START && pc < s + STUB_OFF_X87_END;
+}
+static inline bool in_lookup_stub(u64 pc) { // the ones that return through x30, which they leave alone
+    u64 at = pc - stubs_of(pc);
+    return at < STUB_OFF_RET_MISS || (at >= STUB_OFF_LOOKUP_SHARED && at < STUB_OFF_RET_MISS_L1);
 }
 static bool rep_page_site(u64 pc, bool *movs) {
     u64 s = stubs_of(pc);
@@ -1642,6 +1738,7 @@ static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
     if (in_rep_stub(pc)) { // inside a rep instruction, called from its block; the loop heads are boundaries
         bool e;
         u64 s = stubs_of(pc), rip = rip_of_pc(c->x[R_LR] - 4, &e, found);
+        me->at_block = 0;
         *exact = pc == s + STUB_OFF_REP_MOVS_HEAD || pc == s + STUB_OFF_REP_STOS_HEAD ||
                  pc == s + STUB_OFF_REP_PAGE_MOVS_HEAD || pc == s + STUB_OFF_REP_PAGE_STOS_HEAD;
         return rip;
@@ -1649,25 +1746,36 @@ static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
     if (in_x87_stub(pc)) { // inside an EL0 x87 stub called via bl from its block
         bool e;
         u64 rip = rip_of_pc(c->x[R_LR] - 4, &e, found);
+        me->at_block = 0;
         *exact = false;
         return rip;
     }
     BlockEntry *b = find_block(pc);
     *exact = false;
     *found = b != 0;
+    me->at_block = b;
     if (!b)
         return 0;
     PcMap *m = (PcMap *)PRIV(OFF_PCMAP) + b->map_off;
     u32 word = (u32)((pc - (PRIV_VA + OFF_CC)) >> 2) - b->arm_off;
-    u32 best = 0;
-    for (u32 i = 0; i < b->map_count; i++) {
-        if (m[i].arm_word <= word)
-            best = i;
-        else
-            break;
-    }
+    u32 best = 0; // the last row at or before the word, by halves and without a branch to guess
+    for (u32 n = b->map_count; n > 1; n -= n / 2)
+        best = m[best + n / 2].arm_word <= word ? best + n / 2 : best;
     *exact = m[best].arm_word == word;
-    return b->rip + m[best].rip_off;
+    // An instruction without code of its own has the same place as the one after it. That makes no difference (the first of them could be a nop), but for two cases. A run of stack
+    // updates can begin with such a one (stack_moves in translate.c), and nothing of the run has happened yet. And at the entry of a dead block there is other code now: it stands for
+    // the address of the first. Once it has been entered it leads to the new block, which knows better.
+    if (best && *exact && m[best - 1].arm_word == word) {
+        u32 w = __atomic_load_n((const u32 *)pc, __ATOMIC_RELAXED);
+        bool leads = (w & 0xFC000000u) == 0x14000000u;
+        while (best && m[best - 1].arm_word == word && (leads || w == (0xD4000001u | SVC_DEAD << 5) || (m[best].rip_off & PCMAP_RSP)))
+            best--;
+        *exact = !leads;
+    }
+    if (m[best].rip_off & PCMAP_RSP)
+        *exact = false;
+    me->at_row = &m[best];
+    return b->rip + (m[best].rip_off & PCMAP_RIP_OFF);
 }
 
 static u64 rip_here(u64 pc) {
@@ -1675,6 +1783,27 @@ static u64 rip_here(u64 pc) {
     u64 rip = rip_of_pc(pc, &e, &f);
     if (!f)
         stop(STOP_MONITOR_FAULT, 0, c->esr, c->far, pc);
+    return rip;
+}
+
+// The same for the instruction whose access has just faulted, when what follows goes on from x86's state and not at c->elr: inside a run of pushes or pops rsp isn't in x4
+// (see stack_moves in translate.c), and is put there. So call it once. A pop or ret reads at rsp, a push writes 8 below it.
+static u64 x86_here(void) {
+    u64 rip = rip_here(c->elr);
+    const BlockEntry *b = me->at_block;
+    if (b) { // the last of the rows with this place has the access
+        const PcMap *row = me->at_row, *last = (const PcMap *)PRIV(OFF_PCMAP) + b->map_off + b->map_count - 1;
+        while (row < last && row[1].arm_word == row->arm_word)
+            row++;
+        me->at_row = row;
+        rip = b->rip + (row->rip_off & PCMAP_RIP_OFF);
+    }
+    if (b && (me->at_row->rip_off & PCMAP_RSP)) {
+        u32 w = *(const u32 *)c->elr;
+        if ((w & 0xFFA003E0u) != 0xF8000080u) // ldr or str of a 64-bit register at [x4, #n]
+            stop(STOP_MONITOR_FAULT, 7, c->esr, c->far, c->elr);
+        c->x[4] += (u64)((i64)(int32_t)(w << 11) >> 23) + (w & (1u << 22) ? 0 : 8);
+    }
     return rip;
 }
 
@@ -1724,12 +1853,24 @@ static void x87_flush_d(void);
 static void x87_fast_sync(void);
 static void rflags_sync_deferred(void);
 static void hv_stimer_stage_handoff(void);
+// This vCPU goes elsewhere before its one-off store to a code frame has run (see smc_held), and the others needn't wait for it: they do so in the monitor, where they can't leave for
+// QEMU, and QEMU may keep this one until they have. The store faults again when its turn comes.
+static inline void smc_let_go(void) {
+    if (me->smc_held)
+        __atomic_store_n(&me->smc_held, 0, __ATOMIC_RELEASE);
+}
 _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d) {
     if (reason == STOP_MONITOR_FAULT)
         c->req_a[5] = capture_code_word(d);
     mon_unlock_all();
+    smc_let_go();
     rflags_sync_deferred();
     bool resumable = c->hybrid && rip && (reason == STOP_UNTRANSLATED || reason == STOP_UNSUPPORTED || reason == STOP_FALLBACK);
+    if (__builtin_expect(me->one, 0)) // QEMU does this one, with the breakpoints and the trap flag it finds
+        one_give_up();
+    if (resumable && rip == me->passed_rip)
+        c->rflags_sys |= RF_RF;
+    me->passed_rip = ~0ULL;
     // A vector already taken from QEMU's APIC goes first. The instruction restarts on return from the handler, and the host never sits on
     // an interrupt it cannot see through a long stay on TCG.
     if (resumable && c->irq_pending && (c->rflags_sys & RF_IF) && rip != c->irq_shadow_rip) {
@@ -1918,6 +2059,83 @@ static u64 rflags_get(void) {
     return r;
 }
 
+// ---- Back to where an interrupt or a page fault came in ----
+// IRET mostly continues in the middle of a block, where no other block begins. Building one there takes the host 20 us or more, for code that will hardly ever be entered at
+// that address again. So where in the translated code this vCPU was is noted when the interrupt or fault is delivered, along with every register. If the return then finds
+// all x86 registers as they were and the code still in place, it goes on right there.
+// Whatever a block remembers from one instruction to the next, it has worked out from x86 registers, so if those are equal, putting the others back makes it right again. The
+// exceptions are marked in its map (PCMAP_NOT_BACK). Values it has read from memory for an instruction that isn't complete could be out of date, so a fault is only noted
+// at the instruction's first access.
+static inline u32 resume_slot(u64 rip, u64 rsp) { return (u32)((rip ^ (rip >> 5) ^ (rsp >> 4) ^ (rsp >> 13)) & (RESUMES - 1u)); }
+
+static u64 rflags_get(void);
+static u32 block_word(const BlockEntry *b, u64 entry);
+static void resume_note(u64 rip) { // right after rip_of_pc(c->elr)
+    const BlockEntry *b = me->at_block;
+    const PcMap *row = me->at_row;
+    if (!b || c->compat || (row->rip_off & PCMAP_NOT_BACK) || (me->deopt_synced && me->deopt_synced_elr == c->elr))
+        return;
+    u64 entry = PRIV_VA + OFF_CC + (u64)b->arm_off * 4;
+    // A kill replaces the entry's first word, and later that can be a branch to the new block. With more than one vCPU every block begins with a nop, so anything else there is a dead
+    // block, which this one can still be in. A single vCPU isn't in one any more when something has been put in its place.
+    u32 word = block_word(b, entry);
+    if (word == (0xD4000001u | SVC_DEAD << 5) || (smp && word != ARM_NOP))
+        return;
+    for (u64 p = entry + row->arm_word * 4u; p < c->elr; p += 4) {
+        u32 w = *(u32 *)p, base = (w >> 5) & 31u;
+        if ((w & 0x0A000000u) == 0x08000000u && base != 18u && base != R_RS) // a load or store, and not one of the engine's own
+            return;
+    }
+    u32 at = resume_slot(rip, c->x[4]);
+    Resume *r = &me->resumes[at];
+    r->rip = rip;
+    r->arm = c->elr;
+    r->entry = entry;
+    r->word = word;
+    r->cr3 = views[c->view].cr3;
+    r->cr0 = c->cr0;
+    r->cr4 = c->cr4;
+    r->view = c->view;
+    r->rgen = __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE);
+    r->mxcsr = c->mxcsr;
+    r->nzcv = (u32)c->spsr & (0xFu << 28);
+    for (u32 i = 0; i < 31; i++)
+        r->x[i] = c->x[i];
+    mon_vec_save(r->v);
+    for (u32 i = 0; i < 8; i++) {
+        r->ymm_hi[i][0] = c->ymm_hi[8 + i][0];
+        r->ymm_hi[i][1] = c->ymm_hi[8 + i][1];
+    }
+    r->rflags = rflags_get(); // which takes the block's flags apart, so last
+    me->resumes_live |= 1u << at;
+    c->stat_resume_noted++;
+}
+
+// IRET has set everything up to go on at rip. Returns where in the code cache, or 0.
+static u64 resume_back(u64 rip, u64 rflags) {
+    u32 at = resume_slot(rip, c->x[4]);
+    const Resume *r = &me->resumes[at];
+    if (!(me->resumes_live & (1u << at)) || r->rip != rip || r->rflags != rflags || r->view != c->view || c->compat || c->tr_flushed || (!me->debug_on && (c->dr[7] & 0xffULL)) || (me->exec_on && code_hits(rip)) ||
+        r->cr3 != views[c->view].cr3 || r->cr0 != c->cr0 || r->cr4 != c->cr4 || r->mxcsr != c->mxcsr ||
+        r->rgen != __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE) || __atomic_load_n(&rs_epoch_shared, __ATOMIC_ACQUIRE) != me->rs_epoch ||
+        __atomic_load_n((u32 *)r->entry, __ATOMIC_ACQUIRE) != r->word)
+        return 0;
+    u64 differ = (r->x[R_FS] ^ c->x[R_FS]) | (r->x[R_GS] ^ c->x[R_GS]);
+    for (u32 i = 0; i < 16; i++)
+        differ |= r->x[i] ^ c->x[i];
+    for (u32 i = 0; i < 8; i++)
+        differ |= (r->ymm_hi[i][0] ^ c->ymm_hi[8 + i][0]) | (r->ymm_hi[i][1] ^ c->ymm_hi[8 + i][1]);
+    if (differ || !mon_vec_back(r->v))
+        return 0;
+    static const u8 own[] = {16, 17, 20, 21, 22, 23, 24, 25, 29, 30};
+    for (u32 i = 0; i < sizeof own; i++)
+        c->x[own[i]] = r->x[own[i]];
+    c->spsr = (c->spsr & ~(0xFULL << 28)) | r->nzcv;
+    me->deopt_synced = false;
+    c->stat_resumed++;
+    return r->arm;
+}
+
 static void rflags_set(u64 r) {
     u64 s = c->spsr & ~(0xFULL << 28);
     if (!(r & RF_CF))
@@ -1943,6 +2161,15 @@ static void view_rs_prepare(u32 idx) {
     sent[1] = 0;
 }
 
+// This vCPU's copies of the keys stay only if the view's generation is the one it has seen. It must not write them back if they do: another vCPU may be taking them away just now.
+static inline void keys_stay(bool same) {
+    if (same)
+        return;
+    c->shared_slot_active = 0;
+    c->kern_pml4_active = 0;
+    c->shared_pt_epoch = 0;
+}
+
 static void view_shared_slots_clear(u32 idx) {
     View *v = &views[idx];
     bool had_user = v->shared_slot_mask != 0;
@@ -1966,9 +2193,10 @@ static void view_shared_slots_clear(u32 idx) {
         }
         v->kern_pml4_gen++;
     }
+    __atomic_store_n(&v->keys_gen, v->keys_gen + 1, __ATOMIC_SEQ_CST); // a vCPU on its way into the view either sees this, or is seen here to be in it: see view_activate
     for (u32 cpu = 0; cpu < c0->vcpu_count; cpu++) {
         EngineCtx *ec = (EngineCtx *)(PRIV_VA + OFF_CTX + (u64)cpu * CTX_SLOT);
-        if (ec->view == idx) {
+        if (__atomic_load_n(&ec->view, __ATOMIC_SEQ_CST) == idx) {
             if (had_user)
                 __atomic_store_n(&ec->shared_slot_active, 0, __ATOMIC_RELEASE);
             if (had_pt)
@@ -1979,6 +2207,8 @@ static void view_shared_slots_clear(u32 idx) {
     }
 }
 
+// The next three write only this vCPU's own copy of the keys. The first two also note whose they are, or view_activate would take them for the ones it left there before. Another vCPU in the same address
+// space fetches a key when it misses it, or when it next comes here: written from here, it could arrive after that one has gone on to another address space.
 static bool view_kern_pml4_set(View *v, u32 pml4_idx, u32 key) {
     if (v->cpl != 0 || pml4_idx < 256 || pml4_idx >= 512 || !key)
         return false;
@@ -1995,33 +2225,19 @@ static bool view_kern_pml4_set(View *v, u32 pml4_idx, u32 key) {
             return false;
         slot = v->kern_pml4_count++;
     }
-    if (v->kern_pml4_idx[slot] == pml4_idx && v->kern_pml4_key[slot] == key) {
-        if (c->view == idx && (!c->kern_pml4_active || c->kern_pml4_idx[slot] != pml4_idx || c->kern_pml4_key[slot] != key)) {
-            for (u32 s = 0; s < 4; s++) {
-                c->kern_pml4_idx[s] = v->kern_pml4_idx[s];
-                c->kern_pml4_key[s] = v->kern_pml4_key[s];
-            }
-            __atomic_store_n(&c->kern_pml4_active, 1, __ATOMIC_RELEASE);
-        }
-        return true;
+    if (v->kern_pml4_idx[slot] != pml4_idx || v->kern_pml4_key[slot] != key) {
+        v->kern_pml4_idx[slot] = pml4_idx;
+        v->kern_pml4_key[slot] = key;
+        v->kern_pml4_gen++;
     }
-    v->kern_pml4_idx[slot] = pml4_idx;
-    v->kern_pml4_key[slot] = key;
-    v->kern_pml4_gen++;
-    for (u32 cpu = 0; cpu < c0->vcpu_count; cpu++) {
-        EngineCtx *ec = (EngineCtx *)(PRIV_VA + OFF_CTX + (u64)cpu * CTX_SLOT);
-        if (ec->view == idx) {
-            if (!ec->kern_pml4_active) {
-                for (u32 s = 0; s < 4; s++) {
-                    ec->kern_pml4_idx[s] = v->kern_pml4_idx[s];
-                    ec->kern_pml4_key[s] = v->kern_pml4_key[s];
-                }
-                __atomic_store_n(&ec->kern_pml4_active, 1, __ATOMIC_RELEASE);
-            } else {
-                __atomic_store_n(&ec->kern_pml4_key[slot], key, __ATOMIC_RELEASE);
-                __atomic_store_n(&ec->kern_pml4_idx[slot], pml4_idx, __ATOMIC_RELEASE);
-            }
+    if (c->view == idx && (!c->kern_pml4_active || c->kern_pml4_idx[slot] != pml4_idx || c->kern_pml4_key[slot] != key)) {
+        for (u32 s = 0; s < 4; s++) {
+            c->kern_pml4_idx[s] = v->kern_pml4_idx[s];
+            c->kern_pml4_key[s] = v->kern_pml4_key[s];
         }
+        me->last_kern_view = idx + 1;
+        me->last_kern_gen = v->kern_pml4_gen;
+        __atomic_store_n(&c->kern_pml4_active, 1, __ATOMIC_RELEASE);
     }
     return true;
 }
@@ -2030,28 +2246,17 @@ static void view_shared_slot_set(View *v, u32 slot, u32 key) {
     if (v->cpl != 3 || slot >= 31 || !key)
         return;
     u32 idx = (u32)(v - views);
-    if (v->shared_slot_key[slot] == key && (v->shared_slot_mask & (1u << slot))) {
-        if (c->view == idx && (!c->shared_slot_active || c->shared_slot_key[slot] != key)) {
-            for (u32 s = 0; s < 32; s++)
-                c->shared_slot_key[s] = v->shared_slot_key[s];
-            __atomic_store_n(&c->shared_slot_active, 1, __ATOMIC_RELEASE);
-        }
-        return;
+    if (v->shared_slot_key[slot] != key || !(v->shared_slot_mask & (1u << slot))) {
+        v->shared_slot_key[slot] = key;
+        v->shared_slot_mask |= (1u << slot);
+        v->shared_slot_gen++;
     }
-    v->shared_slot_key[slot] = key;
-    v->shared_slot_mask |= (1u << slot);
-    v->shared_slot_gen++;
-    for (u32 cpu = 0; cpu < c0->vcpu_count; cpu++) {
-        EngineCtx *ec = (EngineCtx *)(PRIV_VA + OFF_CTX + (u64)cpu * CTX_SLOT);
-        if (ec->view == idx) {
-            if (!ec->shared_slot_active) {
-                for (u32 s = 0; s < 32; s++)
-                    ec->shared_slot_key[s] = v->shared_slot_key[s];
-                __atomic_store_n(&ec->shared_slot_active, 1, __ATOMIC_RELEASE);
-            } else {
-                __atomic_store_n(&ec->shared_slot_key[slot], key, __ATOMIC_RELEASE);
-            }
-        }
+    if (c->view == idx && (!c->shared_slot_active || c->shared_slot_key[slot] != key)) {
+        for (u32 s = 0; s < 32; s++)
+            c->shared_slot_key[s] = v->shared_slot_key[s];
+        me->last_shared_view = idx + 1;
+        me->last_shared_gen = v->shared_slot_gen;
+        __atomic_store_n(&c->shared_slot_active, 1, __ATOMIC_RELEASE);
     }
 }
 
@@ -2062,8 +2267,10 @@ static void view_shared_pt_set(View *v, u64 rip, u32 key) {
     if (!v->shared_pt_epoch) {
         u32 ep = ++shared_pt_epoch_seq;
         if (ep >= (1u << 18)) {
-            for (u32 i = 0; i < view_count; i++)
+            for (u32 i = 0; i < view_count; i++) {
                 views[i].shared_pt_epoch = 0;
+                __atomic_store_n(&views[i].keys_gen, views[i].keys_gen + 1, __ATOMIC_SEQ_CST);
+            }
             for (u32 cpu = 0; cpu < c0->vcpu_count; cpu++) {
                 EngineCtx *ec = (EngineCtx *)(PRIV_VA + OFF_CTX + (u64)cpu * CTX_SLOT);
                 __atomic_store_n(&ec->shared_pt_epoch, 0, __ATOMIC_RELEASE);
@@ -2073,11 +2280,6 @@ static void view_shared_pt_set(View *v, u64 rip, u32 key) {
             ep = shared_pt_epoch_seq = 1;
         }
         v->shared_pt_epoch = ep;
-        for (u32 cpu = 0; cpu < c0->vcpu_count; cpu++) {
-            EngineCtx *ec = (EngineCtx *)(PRIV_VA + OFF_CTX + (u64)cpu * CTX_SLOT);
-            if (ec->view == idx)
-                __atomic_store_n(&ec->shared_pt_epoch, ep, __ATOMIC_RELEASE);
-        }
     }
     if (c->view == idx) {
         u32 slot2m = (u32)((rip - SHARED_USER_BASE) >> 21);
@@ -2088,7 +2290,8 @@ static void view_shared_pt_set(View *v, u64 rip, u32 key) {
     }
 }
 
-static u64 shared_hash_lookup(u32 key, u64 rip) {
+// Also gives arm's index in the block table.
+static u64 shared_hash_find(u32 key, u64 rip, u32 *block) {
     const SharedHashEntry *t = (const SharedHashEntry *)PRIV(OFF_SHARED_HASH);
     u32 h;
     u64 hk = rip ^ ((u64)key << 40);
@@ -2106,18 +2309,26 @@ static u64 shared_hash_lookup(u32 key, u64 rip) {
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (__atomic_load_n(&t[h].seq, __ATOMIC_RELAXED) == seq1 &&
                 __atomic_load_n(&t[h].rip, __ATOMIC_RELAXED) == rip &&
-                __atomic_load_n(&t[h].key, __ATOMIC_RELAXED) == key)
+                __atomic_load_n(&t[h].key, __ATOMIC_RELAXED) == key) {
+                *block = (u32)(seq1 >> 32);
                 return arm;
+            }
             return 0;
         }
     }
     return 0;
 }
 
-static void view_build(u32 idx, u64 key, u32 cpl) {
+static u64 shared_hash_lookup(u32 key, u64 rip) {
+    u32 block;
+    return shared_hash_find(key, rip, &block);
+}
+
+static void view_build(u32 idx, u64 key, u32 cpl, u64 program) {
     View *v = &views[idx];
     v->cr3 = key;
     v->cpl = cpl;
+    v->program = program;
     v->stale_pin = 0;
     v->ring_peer = 0;
     v->pin_count = 0;
@@ -2203,6 +2414,8 @@ static void view_drop(u32 best) {
         __atomic_fetch_sub(&pin_stale_count, 1, __ATOMIC_RELEASE);
     }
     c->stat_view_evictions++;
+    static u64 freed_stamp;
+    v->freed = ++freed_stamp;
     // Code marks need no invalidation one by one: the host drops all the view's own blocks together.
     evicting = true;
     zap_table(pool_index((void *)v->root0));
@@ -2215,6 +2428,7 @@ static void view_drop(u32 best) {
         if (__atomic_load_n(&views[i].ring_peer, __ATOMIC_RELAXED) == best + 1u)
             __atomic_store_n(&views[i].ring_peer, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&v->rs_gen, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&c0->code_moves, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&l1_recycle_gen, 1, __ATOMIC_RELEASE);
     if (smp && me->pending_drop_count < 8) {
         // Reserve slot as dropping (valid == 2) and run HC_VIEW_DROP after mon_unlock()
@@ -2272,6 +2486,52 @@ static void pool_reclaim(void) {
     }
 }
 
+// Which program an address space runs: in 64-bit Windows, GS in user mode points at the thread's block, which names itself and the process's, and that says where the program lies. Windows keeps a
+// program at one address while it has its file in memory, and two programs hardly ever share one. A guess at what is worth keeping, no more: nothing counts on its being right.
+static bool windows_guest(void);
+static bool read_guest_no_ad(u64 va, void *out, u32 n, u32 access);
+static u64 program_running(u32 cpl) {
+    u64 gs = c->x[R_GS], self = 0, process = 0, image = 0;
+    if (!(c0->mon_fast & 64u) || (cpl & 3u) != 3u || !gs || is_legacy32() || !(windows_guest() || (c0->mon_fast & 0x10000u)))
+        return 0;
+    bool any = walk_any_tables;
+    walk_any_tables = true;
+    bool ok = read_guest_no_ad(gs + 0x30, &self, 8, 4) && self == gs && read_guest_no_ad(gs + 0x60, &process, 8, 4) && read_guest_no_ad(process + 0x10, &image, 8, 4);
+    walk_any_tables = any;
+    return ok ? image : 0;
+}
+
+// The number for a new address space, or MAX_VIEWS if all are taken. What was translated under a number comes back for whoever has it next if it finds the same bytes at the same address (reuse_dead_block
+// in translate.c), so a program that is started again gets the number of its last run, and other address spaces keep off the numbers programs have had, up to VIEWS_KEPT of them.
+#define VIEWS_KEPT 32
+static u32 view_number(u64 program, u32 cpl) {
+    u32 same = MAX_VIEWS, plain = MAX_VIEWS, oldest = MAX_VIEWS, kept = 0;
+    for (u32 i = 0; i < view_count; i++) {
+        const View *v = &views[i];
+        if (__atomic_load_n(&v->valid, __ATOMIC_ACQUIRE) != 0)
+            continue;
+        if (!v->program) {
+            if (plain == MAX_VIEWS)
+                plain = i;
+            continue;
+        }
+        kept++;
+        if (v->program == program && v->cpl == cpl && (same == MAX_VIEWS || v->freed > views[same].freed))
+            same = i;
+        if (oldest == MAX_VIEWS || v->freed < views[oldest].freed)
+            oldest = i;
+    }
+    c->stat_view_programs += program != 0;
+    c->stat_view_again += same != MAX_VIEWS;
+    if (same != MAX_VIEWS)
+        return same;
+    if (plain != MAX_VIEWS)
+        return plain;
+    if (kept > VIEWS_KEPT || view_count == MAX_VIEWS)
+        return oldest;
+    return view_count++;
+}
+
 static View *view_find_locked(u64 cr3_key, u32 cpl) {
     static u16 hints[4096]; // the last view found under this hash, so that a guest crossing tables at every syscall doesn't scan them all under the lock
     for (;;) {
@@ -2285,50 +2545,42 @@ static View *view_find_locked(u64 cr3_key, u32 cpl) {
                 return &views[i];
             }
         pool_reclaim();
-        u32 idx = MAX_VIEWS;
-        for (u32 i = 0; i < view_count; i++)
-            if (__atomic_load_n(&views[i].valid, __ATOMIC_ACQUIRE) == 0) {
-                idx = i;
-                break;
-            }
+        u64 program = program_running(cpl);
+        u32 idx = view_number(program, cpl);
         if (idx == MAX_VIEWS) {
-            if (view_count < MAX_VIEWS) {
-                idx = view_count++;
-            } else {
+            idx = view_evict();
+            if (idx == MAX_VIEWS && keepers_release_stale())
                 idx = view_evict();
-                if (idx == MAX_VIEWS && keepers_release_stale())
-                    idx = view_evict();
-                if (idx == MAX_VIEWS) {
-                    if (smp) {
-                        bool any_dropping = false;
-                        for (u32 i = 0; i < view_count; i++)
-                            if (__atomic_load_n(&views[i].valid, __ATOMIC_ACQUIRE) == 2) {
-                                any_dropping = true;
-                                break;
-                            }
-                        if (any_dropping && me->lock_depth == 1) {
-                            mon_unlock();
-                            hostcall(HC_YIELD);
-                            mon_lock();
-                            me->lock_site = 1;
-                            continue;
+            if (idx == MAX_VIEWS) {
+                if (smp) {
+                    bool any_dropping = false;
+                    for (u32 i = 0; i < view_count; i++)
+                        if (__atomic_load_n(&views[i].valid, __ATOMIC_ACQUIRE) == 2) {
+                            any_dropping = true;
+                            break;
                         }
-                    }
-                    stop(STOP_UNSUPPORTED, 0, 2, 0, 0); // every view is a keeper or running
-                }
-                if (views[idx].valid == 2) {
-                    if (smp && me->lock_depth == 1) {
-                        // Drop mon_lock so HC_VIEW_DROP(idx) runs unlocked, then re-acquire and re-check.
+                    if (any_dropping && me->lock_depth == 1) {
                         mon_unlock();
+                        hostcall(HC_YIELD);
                         mon_lock();
                         me->lock_site = 1;
                         continue;
                     }
-                    flush_pending_view_drops();
                 }
+                stop(STOP_UNSUPPORTED, 0, 2, 0, 0); // every view is a keeper or running
+            }
+            if (views[idx].valid == 2) {
+                if (smp && me->lock_depth == 1) {
+                    // Drop mon_lock so HC_VIEW_DROP(idx) runs unlocked, then re-acquire and re-check.
+                    mon_unlock();
+                    mon_lock();
+                    me->lock_site = 1;
+                    continue;
+                }
+                flush_pending_view_drops();
             }
         }
-        view_build(idx, cr3_key, cpl);
+        view_build(idx, cr3_key, cpl, program);
         *hint = (u16)idx;
         return &views[idx];
     }
@@ -2428,19 +2680,73 @@ static View *view_find(u64 cr3_key, u32 cpl) {
 }
 
 // The view that keeps code marks for a shared kernel domain: whichever view first translated from it. It is not evicted, so a write to a
-// kernel PTE always meets a mark, however many views have come and gone. Shortcut: a fixed table, more slots than kernels use.
+// kernel PTE always meets a mark, however many views have come and gone.
+// But a part of the kernel's half can differ from one address space to the next (Windows' sessions), and a view's own can change: its process attaches to another, or ends and the next one's
+// tables get its root's frame. The change took its marks there, and with them all code that was marked. From then on its shadow has other tables in that place, or none, and marks for this domain
+// must not go there: they would lie in the other domain's, and the view would use this one's tables for its own accesses. So then the next view that has the domain takes over.
 #define MAX_DOMAIN_KEEPERS 64u
 static struct {
     u64 target;
     u32 view;
 } domain_keepers[MAX_DOMAIN_KEEPERS];
 static u32 domain_keeper_count;
-static View *domain_keeper(u64 pml4e_target, View *requester) {
+static bool leads_to(const View *k, u64 pml4e_target, u32 from, u32 to) { // by one of these entries of its root
+    u64 root = k->cr3 & X_ADDR;
+    if (k->valid != 1 || root + 4096 > c->ram_size)
+        return false;
+    for (u32 i = from; i <= to; i++) {
+        u64 e = __atomic_load_n((const u64 *)RAM(root) + i, __ATOMIC_ACQUIRE);
+        if ((e & X_P) && (e & X_ADDR) == pml4e_target)
+            return true;
+    }
+    return false;
+}
+static bool keeps_more(u32 k, int row);
+static void zap_entry(u64 *e, const ShadowDesc *d);
+static __attribute__((noinline)) View *domain_keeper_now(u32 row, View *requester, u64 va) {
+    u32 slot = (u32)((va >> 39) & 0x1ff), was = domain_keepers[row].view;
+    View *k = &views[was];
+    if (k == requester || leads_to(k, domain_keepers[row].target, slot, slot))
+        return k;
+    u64 *e = (u64 *)k->root1 + slot;
+    if (k->valid == 1 && *e) { // what it still has there goes while it is a keeper, so all that is marked does too
+        zap_why = KILL_PT_TABLE;
+        zap_entry(e, &desc[pool_index((void *)k->root1)]);
+    }
+    domain_keepers[row].view = (u32)(requester - views);
+    requester->keeper = 1;
+    if (!keeps_more(was, -1))
+        k->keeper = 0;
+    return requester;
+}
+static __attribute__((noinline)) View *domain_holder(u32 row, u64 va) { // or 0 if its shadow has other tables there
+    View *k = &views[domain_keepers[row].view];
+    u64 e = __atomic_load_n((const u64 *)k->root1 + ((va >> 39) & 0x1ff), __ATOMIC_ACQUIRE);
+    return is_table_desc(e) && desc[pool_index((void *)IPA_TO_VA(e & PTE_ADDR))].guest_table == domain_keepers[row].target ? k : 0;
+}
+static View *domain_keeper_there(u64 pml4e_target, u64 va) {
     for (u32 i = 0; i < domain_keeper_count; i++)
         if (domain_keepers[i].target == pml4e_target)
-            return &views[domain_keepers[i].view];
+            return domain_holder(i, va);
+    return 0;
+}
+static __attribute__((noinline)) void domain_row_free(u64 pml4e_target) { // one whose keeper has gone elsewhere, and all of its code with that
+    for (u32 i = 0; i < domain_keeper_count; i++)
+        if (!leads_to(&views[domain_keepers[i].view], domain_keepers[i].target, 256, 511)) {
+            u32 was = domain_keepers[i].view;
+            domain_keepers[i] = domain_keepers[--domain_keeper_count];
+            if (!keeps_more(was, -1))
+                views[was].keeper = 0;
+            return;
+        }
+    stop(STOP_UNSUPPORTED, 0, 16, pml4e_target, 0);
+}
+static View *domain_keeper(u64 pml4e_target, View *requester, u64 va) {
+    for (u32 i = 0; i < domain_keeper_count; i++)
+        if (domain_keepers[i].target == pml4e_target)
+            return domain_keeper_now(i, requester, va);
     if (domain_keeper_count == MAX_DOMAIN_KEEPERS)
-        stop(STOP_UNSUPPORTED, 0, 16, pml4e_target, 0);
+        domain_row_free(pml4e_target);
     domain_keepers[domain_keeper_count].target = pml4e_target;
     domain_keepers[domain_keeper_count].view = (u32)(requester - views);
     domain_keeper_count++;
@@ -2557,7 +2863,7 @@ static void view_activate(View *v, bool need_isb) {
     if (((u64 *)v->root0)[(PRIV_VA >> 39) & 0x1ff] != hole_entry_priv) // caught here, a stomped root is a stop with a name and not an abort at EL1
         stop(STOP_UNSUPPORTED, 0, 17, vi, ((u64 *)v->root0)[(PRIV_VA >> 39) & 0x1ff]);
     me->rs_saved[old - views] = c->x[R_RS];
-    u32 vgen = __atomic_load_n(&v->rs_gen, __ATOMIC_ACQUIRE);
+    u32 vgen = __atomic_load_n(&v->rs_gen, __ATOMIC_ACQUIRE) + me->rs_resets;
     if (!me->rs_saved[vi]) { // built by another vCPU
         view_rs_prepare(vi);
         me->rs_gen_seen[vi] = vgen;
@@ -2576,6 +2882,10 @@ static void view_activate(View *v, bool need_isb) {
             me->l1_gen = lg;
         }
     }
+    // view_shared_slots_clear takes the keys from the view and then from every vCPU in it, with no lock that this one would hold. So it's in the view for all to see before it looks at what it has
+    // copied for the last time: if the keys went in between, it does it again, and if they go later it's told.
+keys:;
+    u32 keys_gen = __atomic_load_n(&v->keys_gen, __ATOMIC_ACQUIRE);
     if (v->cpl == 3 && v->shared_slot_mask) {
         u32 sgen = v->shared_slot_gen;
         if (me->last_shared_view != vi + 1 || me->last_shared_gen != sgen) {
@@ -2607,6 +2917,13 @@ static void view_activate(View *v, bool need_isb) {
     } else if (c->kern_pml4_active != 0) {
         c->kern_pml4_active = 0;
     }
+    if (smp) {
+        __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(__atomic_load_n(&v->keys_gen, __ATOMIC_SEQ_CST) != keys_gen, 0)) {
+            me->last_shared_view = me->last_kern_view = 0;
+            goto keys;
+        }
+    }
     WSR(ttbr0_el1, view_ttbr0(v, asid));
     if (old->ttbr1 != v->ttbr1)
         WSR(ttbr1_el1, v->ttbr1);
@@ -2634,24 +2951,41 @@ static void view_switch(u64 key, u32 mode) {
 }
 
 static void reset_my_return_stacks(void) {
-    for (u32 i = 0; i < view_count; i++) {
-        if (me->rs_saved[i])
-            me->rs_saved[i] = view_rs_top(i);
-        me->rs_gen_seen[i] = __atomic_load_n(&views[i].rs_gen, __ATOMIC_ACQUIRE);
-    }
+    u32 gen = __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE);
+    keys_stay(me->rs_gen_seen[c->view] == gen + me->rs_resets);
+    me->rs_resets++;
+    me->rs_gen_seen[c->view] = gen + me->rs_resets;
+    me->rs_saved[c->view] = c->rs_top;
     c->x[R_RS] = c->rs_top;
-    l1_cache_clear_mine();
-    me->l1_gen = __atomic_load_n(&l1_recycle_gen, __ATOMIC_ACQUIRE);
+    // The lookup cache stays. Whoever takes an entry out of a view's table takes it out of every vCPU's cache as well (l1_cache_invalidate_rip in translate.c), and _stub_lookup_l1 looks
+    // at the table again after filling one in. What is left can only lead to the first word of a dead block, which traps.
+    if (!(c0->mon_fast & 32u)) {
+        l1_cache_clear_mine();
+        me->l1_gen = __atomic_load_n(&l1_recycle_gen, __ATOMIC_ACQUIRE);
+    }
     me->lstar_arm = 0;
     me->sysenter_arm = 0;
     me->pf_arm = 0;
     me->irq_arm = 0;
+    me->resumes_live = 0;
     memset(me->jcache, 0, sizeof(me->jcache));
 }
 static void reset_all_return_stacks(void) {
     reset_my_return_stacks();
+    u64 both = __atomic_add_fetch((u64_alias *)&c0->rs_epoch_all, 1ULL << 32 | (u64)smp, __ATOMIC_RELAXED); // and code_moves, with one vCPU only that
     if (smp)
-        me->rs_epoch = __atomic_add_fetch(&rs_epoch_shared, 1, __ATOMIC_RELAXED);
+        me->rs_epoch = (u32)both;
+}
+// This vCPU flushes its TLB, so whatever it goes on to has to be what the tables lead to now. exit_check only looks for what has died since it last looked, and that isn't enough here: a vCPU that is in a dead
+// block when it looks goes on in it to its end, and has a return address into it again as soon as it calls something from there. Such a block needn't even be dead, if it's shared by frame.
+static __attribute__((noinline)) void flushed(void) {
+    u32 moves = __atomic_load_n(&c0->code_moves, __ATOMIC_ACQUIRE);
+    if (moves == c->moves_seen)
+        return;
+    __atomic_store_n(&c->moves_seen, moves, __ATOMIC_RELAXED);
+    c->stat_flushes_moved++;
+    me->rs_epoch = __atomic_load_n(&rs_epoch_shared, __ATOMIC_ACQUIRE);
+    reset_my_return_stacks();
 }
 
 // ---- Shadow fill ----
@@ -2677,6 +3011,29 @@ static inline bool chunk_64k_clean_ram(u64 base_gpa) {
     return (p[0] & mask) == want && (p[1] & mask) == want;
 }
 
+// The guest table that a shadow's link at this level stands for, by what the walk read: the live entry may be gone already. ~0 below a large page, where there is none: it is a fracture.
+static inline __attribute__((always_inline)) u64 mirrored_table(const View *v, const Walk *w, int level) {
+    u64 gt;
+    if (w->walk_mode == 1) { // pae32
+        if (level == 3)
+            gt = ~0ULL;
+        else if (level == 2)
+            gt = w->read[2] & X_ADDR;
+        else
+            gt = w->leaf_level == 0 ? (w->read[1] & X_ADDR) : ~0ULL;
+    } else if (w->walk_mode == 2) { // nonpae32
+        if (level == 3)
+            gt = ~0ULL;
+        else if (level == 2)
+            gt = v->cr3 & 0xfffff000ULL;
+        else
+            gt = w->leaf_level == 0 ? (w->read[1] & 0xfffff000ULL) : ~0ULL;
+    } else {
+        gt = level > w->leaf_level ? (w->read[level] & X_ADDR) : ~0ULL;
+    }
+    return gt;
+}
+
 static u64 *shadow_slot(View *v, u64 va, const Walk *w, int leaf_level_target, u64 **parent_out) {
     if (w->walk_mode != 0)
         va = (u32)va;
@@ -2698,25 +3055,7 @@ static u64 *shadow_slot(View *v, u64 va, const Walk *w, int leaf_level_target, u
         }
         if (!(*e & 1)) {
             int child = level - 1;
-            // The child mirrors the guest table this entry points at. Below a large page there is none: it is a fracture.
-            u64 gt;
-            if (w->walk_mode == 1) { // pae32
-                if (level == 3)
-                    gt = ~0ULL;
-                else if (level == 2)
-                    gt = w->read[2] & X_ADDR;
-                else
-                    gt = w->leaf_level == 0 ? (w->read[1] & X_ADDR) : ~0ULL;
-            } else if (w->walk_mode == 2) { // nonpae32
-                if (level == 3)
-                    gt = ~0ULL;
-                else if (level == 2)
-                    gt = v->cr3 & 0xfffff000ULL;
-                else
-                    gt = w->leaf_level == 0 ? (w->read[1] & 0xfffff000ULL) : ~0ULL;
-            } else {
-                gt = level > w->leaf_level ? (w->read[level] & X_ADDR) : ~0ULL; // what the walk read: the live entry may be gone already
-            }
+            u64 gt = mirrored_table(v, w, level);
             u64 mask = ~((1ULL << (12 + 9 * (child + 1))) - 1);
             u64 base = va & mask;
             u32 idx = pool_alloc(vi, (u32)child, gt, base);
@@ -3124,7 +3463,7 @@ static void raise_pf(u64 va, u32 err, u64 rip) {
 // change to that mapping invalidates the entry (PTE_X_MARK). No host exit, no walk.
 static u64 view_lookup(u64 rip) {
     const u64 *t = (const u64 *)c->x[R_HASH];
-    u32 h = (u32)(rip ^ (rip >> 16)) & (HASH_ENTRIES - 1);
+    u32 h = view_hash_first(rip);
     for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
         u64 key = __atomic_load_n(&t[h * 2], __ATOMIC_ACQUIRE);
         if (!key)
@@ -3144,33 +3483,77 @@ static inline void code_changed(u32 *word) {
     __asm__ volatile("dc cvau, %0\n dsb ish\n ic ivau, %0\n dsb ish\n isb" : : "r"(word) : "memory");
 }
 
+// Puts a shared block in this view's table. With rip's page marked and mon_lock or the lock of the table that says so held, so that a change to this mapping comes later and takes it out again. A kill
+// can come at any time: it takes the block out of OFF_SHARED_HASH, then takes its bits in OFF_HASH_VIEWS and with them the entries. So first the bit, then the
+// entry, and if after that the block is still in OFF_SHARED_HASH and the bit still set, a kill is yet to come to them and finds both. Otherwise out it goes.
+static bool view_fill(u32 view, u64 rip, u64 arm, u32 key, u32 block) {
+    ViewHashState *s = (ViewHashState *)PRIV(OFF_HASH_STATE) + view;
+    u64 *t = (u64 *)PRIV(OFF_HASH_EL1 + (u64)view * HASH_BYTES);
+    u64 *bits = (u64 *)PRIV(OFF_HASH_VIEWS) + (u64)block * (MAX_VIEWS / 64) + view / 64, bit = 1ULL << (view % 64);
+    u32 epoch = __atomic_load_n(&s->epoch, __ATOMIC_ACQUIRE), now;
+    if (__atomic_load_n(&s->used, __ATOMIC_RELAXED) >= HASH_FULL)
+        return false; // the host starts the table again
+    __atomic_fetch_or(bits, bit, __ATOMIC_SEQ_CST);
+    long long at = view_hash_put(t, s, rip, arm, false);
+    if (at < 0)
+        return false;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (shared_hash_find(key, rip, &now) == arm && (__atomic_load_n(bits, __ATOMIC_RELAXED) & bit) &&
+        __atomic_load_n(&s->epoch, __ATOMIC_RELAXED) == epoch)
+        return true;
+    view_hash_exchange(&t[at * 2], rip, arm, 1, 0);
+    return false;
+}
+
 // tr_link, for a target this view already knows, with no way out of the VM. Half of all host calls in a fork loop did only this.
+// Does the code for rip go on at arm for good: is it the start of this block, or where the block goes on after a call, once that has been entered from elsewhere (the
+// translator's enter_ret_point)? A kill overwrites the first word of either, so a branch may lead there.
+static bool enters_at(const BlockEntry *b, u64 arm, u64 rip) {
+    if (arm == PRIV_VA + OFF_CC + (u64)b->arm_off * 4ULL)
+        return b->rip == rip;
+    if (!(c0->mon_fast & 16u) || __atomic_load_n((const u32 *)arm, __ATOMIC_RELAXED) != 0xD503201Fu)
+        return false;
+    const PcMap *m = (const PcMap *)PRIV(OFF_PCMAP) + b->map_off;
+    u32 word = (u32)((arm - (PRIV_VA + OFF_CC)) >> 2) - b->arm_off;
+    for (u32 i = 0; i < b->map_count && m[i].arm_word <= word; i++)
+        if (m[i].arm_word == word && b->rip + (m[i].rip_off & PCMAP_RIP_OFF) == rip && !(m[i].rip_off & PCMAP_RSP))
+            return true;
+    return false;
+}
+
 static void link_here(u64 site, u32 kind, u64 arm, u64 target) {
     BlockEntry *from = find_block(site), *to = find_block(arm);
     u32 *s = (u32 *)site, was = *s;
     bool valid_site = (kind == SVC_CALL)
                           ? ((was & 0xFC000000u) == 0x94000000u)
                           : ((was & 0xFFE0001Fu) == 0xD4000001u);
-    if (site == arm || !valid_site || !to || to->rip != target ||
-        (PRIV_VA + OFF_CC + (u64)to->arm_off * 4ULL) != arm)
-        return; // as in tr_link: dead/revived or mismatched target/site
+    if (site == arm || !valid_site || !to || !enters_at(to, arm, target)) { // as in tr_link: dead/revived or mismatched target/site
+        c->stat_unlinked[site == arm || !valid_site ? 0 : !to ? 1 : 2]++;
+        return;
+    }
     // PFN-shared user blocks are only guaranteed to share the same mapping within a single 4 KiB page;
     // cross-page transfers use a per-view lookup tail so each process resolves its own neighbor page.
     bool same_domain = from && from->key == to->key &&
-        (!IS_KEY_PFN_USER(from->key) || (from->rip & ~0xfffULL) == (to->rip & ~0xfffULL));
+        (!IS_KEY_PFN_USER(from->key) || (from->rip & ~0xfffULL) == (target & ~0xfffULL));
     if (from && !same_domain && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
         c->req_a[0] = site;
-        c->req_a[1] = to->rip;
+        c->req_a[1] = target;
         hostcall(HC_CALL_TAIL);
         return;
     }
-    if (!same_domain)
-        return; // a link is forever, so it may only join blocks of one domain
+    if (!same_domain) { // a link is forever, so it may only join blocks of one domain
+        c->stat_unlinked[3]++;
+        return;
+    }
     i64 d = ((i64)arm - (i64)site) >> 2;
-    if (d < -(1 << 25) || d >= (1 << 25)) // the parts of the cache are out of reach of each other
+    if (d < -(1 << 25) || d >= (1 << 25)) { // the parts of the cache are out of reach of each other
+        c->stat_unlinked[4]++;
         return;
-    if (!__atomic_compare_exchange_n(s, &was, (kind == SVC_CALL ? 0x94000000u : 0x14000000u) | ((u32)d & 0x3ffffff), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    }
+    if (!__atomic_compare_exchange_n(s, &was, (kind == SVC_CALL ? 0x94000000u : 0x14000000u) | ((u32)d & 0x3ffffff), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        c->stat_unlinked[5]++;
         return;
+    }
     code_changed(s);
     if (kind == SVC_JCC) { // as in tr_link: straight from the conditional branch if it reaches
         u32 *cond = s - s[3];
@@ -3258,21 +3641,140 @@ static inline void mark_x_slot(u64 *slot) {
     }
 }
 
+// ---- What is in place already ----
+// For a store or a change of the mapping to find code, its frame is marked and write-protected, and so is the page in the view it was translated in, or for shared kernel code in the
+// domain's keeper. That takes the monitor lock, but only for the first block of a page. For all others looking is enough. Marks are only set by the holder of the monitor lock, and
+// one goes only under that lock or the one of the table it is in. So with that lock, and as a reader of the other, a mark that is there stays, and so does the mapping. A change comes after,
+// and kills what it then finds: all that was published before looking.
+// Where va's leaf entry is in v's shadow, or 0 if the tables don't reach it.
+static u64 *shadow_peek(const View *v, u64 va) {
+    u64 table_va = va >> 47 ? v->root1 : v->root0;
+    for (int level = 3; level > 0; level--) {
+        u64 e = __atomic_load_n(&((u64 *)table_va)[(va >> (12 + 9 * level)) & 0x1ff], __ATOMIC_ACQUIRE);
+        if (!is_table_desc(e))
+            return 0;
+        table_va = IPA_TO_VA(e & PTE_ADDR);
+        ShadowDesc *td = &desc[pool_index((void *)table_va)];
+        if (__atomic_load_n(&td->writes, __ATOMIC_RELAXED)) // a table that is walked through isn't written for nothing: see shadow_slot
+            __atomic_store_n(&td->writes, 0u, __ATOMIC_RELAXED);
+    }
+    return &((u64 *)table_va)[(va >> 12) & 0x1ff];
+}
+
+// Is it all there for code at va, read from frame, with holder the view that has the mark? As a reader. Then does fill's work before letting go, if there is any.
+typedef struct {
+    u64 arm;
+    u32 key, block;
+} Fill;
+static inline void ahead_mark(const u64 *slot) { // with a lock held under which the mark can't go: a new block of its page will go by it
+    __atomic_store_n(&c->ahead_lost, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->ahead_slot, (u64)slot, __ATOMIC_SEQ_CST);
+}
+static inline void ahead_mark_next(const u64 *slot, u64 va) { // and by this one, if it runs on into the page at va
+    __atomic_store_n(&c->ahead_slot_next, (u64)slot, __ATOMIC_SEQ_CST);
+    c->ahead_next = va;
+}
+static void mark_gone(const u64 *slot) {
+    __atomic_fetch_add(&shadow_evict_seq, 1, __ATOMIC_SEQ_CST);
+    for (u32 cpu = 0; smp && cpu < c0->vcpu_count; cpu++) {
+        EngineCtx *o = (EngineCtx *)(PRIV_VA + OFF_CTX + (u64)cpu * CTX_SLOT);
+        if (__atomic_load_n(&o->ahead_slot, __ATOMIC_SEQ_CST) == (u64)slot || __atomic_load_n(&o->ahead_slot_next, __ATOMIC_SEQ_CST) == (u64)slot)
+            __atomic_store_n(&o->ahead_lost, 1, __ATOMIC_RELEASE);
+    }
+}
+static bool in_place(const View *holder, u64 va, u64 frame, const Fill *fill) {
+    bool ok = false;
+    pt_lock_acquire_one(pt_lock_bucket((u32)(holder - views), va >> 21));
+    const u64 *slot = shadow_peek(holder, va);
+    if (slot && (*slot & PTE_X_MARK) && (__atomic_load_n(&page_info[frame >> 12], __ATOMIC_ACQUIRE) & PI_CODE)) {
+        Walk now = x86_walk(c->cr3, va, 16 | (c->cpl == 3 ? 4 : 0), true);
+        ok = now.ok && (now.gpa & ~0xfffULL) == frame && (!fill || view_fill(c->view, va, fill->arm, fill->key, fill->block));
+        ahead_mark(ok ? slot : 0);
+    }
+    pt_locks_release_all();
+    return ok;
+}
+
+static bool page_in_place(const View *v, u64 rip, u64 frame, const Fill *fill) {
+    u64 root = v->cr3 & X_ADDR;
+    mon_read_lock();
+    bool ok = root < c->ram_size && (__atomic_load_n(&page_info[root >> 12], __ATOMIC_ACQUIRE) & PI_PT) && in_place(v, rip, frame, fill);
+    mon_read_unlock();
+    return ok;
+}
+
+// For resume_note: the first word of block b, or a dead block's if this vCPU's address space leads to something else there by now. A block that is shared by frame lives on for others when this one has got
+// another page, so being alive isn't enough: every interrupt would bring a loop back into it, whatever has been flushed meanwhile.
+static __attribute__((noinline)) u32 block_word(const BlockEntry *b, u64 entry) {
+    u32 word = __atomic_load_n((u32 *)entry, __ATOMIC_ACQUIRE), key = b->key;
+    u64 root = c->cr3 & X_ADDR, rip = b->rip;
+    bool here = key < 0x40000000u; // the view's own die with the mapping
+    if (IS_KEY_PFN_USER(key))
+        here = page_in_place(view_current(), rip, (u64)(key & 0x00FFFFFFu) << 12, 0);
+    else if (!here && c->cpl == 0 && (rip >> 47) && root < c->ram_size) { // the kernel's go by the table under the root, and die when somebody changes one of its entries
+        u64 e = __atomic_load_n((u64 *)RAM(root + ((rip >> 39) & 0x1ff) * 8), __ATOMIC_ACQUIRE);
+        here = (e & X_P) && key == (0x40000000u | (u32)((e >> 12) & 0x3FFFFFFFu));
+    } else if (!here)
+        here = view_lookup(rip) == entry;
+    return here ? word : (0xD4000001u | SVC_DEAD << 5);
+}
+
+// Before or after a translation: is there nothing to do for it that needs the lock?
+static bool all_in_place(const View *v, u64 rip, const Walk *w) {
+    u64 frame = c->req_r[2], next = c->req_r[1], next_frame = c->req_r[3], root = v->cr3 & X_ADDR;
+    if (!(frame & 1) || is_legacy32())
+        return false;
+    mon_read_lock();
+    const View *holder = v;
+    bool ok = root < c->ram_size && (__atomic_load_n(&page_info[root >> 12], __ATOMIC_ACQUIRE) & PI_PT);
+    if (c->cpl == 0 && (rip >> 47) && !view_avx_disabled()) { // shared kernel code: the mark is the keeper's, and this view has its own path to the domain
+        u32 i = (u32)((rip >> 39) & 0x1ff), key = 0x40000000u | (u32)((w->read[3] >> 12) & 0x3FFFFFFFu), s = 0;
+        while (s < 4 && c->kern_pml4_idx[s] != i)
+            s++;
+        bool known = v->cpl != 0 || (s < 4 ? c->kern_pml4_active && c->kern_pml4_key[s] == key : v->kern_pml4_count >= 4); // as view_kern_pml4_set would leave it
+        holder = domain_keeper_there(w->read[3] & X_ADDR, rip);
+        ok = ok && c->share_user && holder && v->sees_shared && known && is_table_desc(__atomic_load_n(&((u64 *)v->root1)[i], __ATOMIC_ACQUIRE));
+    }
+    ok = ok && in_place(holder, rip, frame & ~1ULL, 0) && (!next_frame || in_place(holder, next, next_frame & ~1ULL, 0));
+    mon_read_unlock();
+    return ok;
+}
+
+// Whether they lead to the domain's table, not whether there is a page at va just now: one that another vCPU has taken away leaves the table's other pages, and the marks for them, where they are.
+// A keeper that lost its role over it would have those marks ignored, and code from the other pages would outlive them.
 static inline u64 shared_domain_of_walk(const Walk *own, u64 va, u64 directory) {
     bool compat = (directory & SHARED_COMPAT_TAG) != 0;
     bool user_pt = engine_shared_is_user_pt_domain(directory);
     bool is_l1 = compat || user_pt;
-    if (!own->ok || own->leaf_level > (is_l1 ? 0 : 1))
-        return ~0ULL; // matches no domain: a failed walk must never pass for one, or shadow_slot follows its missing entries
+    bool there = (u64)own->chain[1] > 1; // (0 if not; compared with 0 the branch would turn round, and view_pin_miss no longer fit its profile)
+    if (!there || own->leaf_level > (is_l1 ? 0 : 1))
+        return ~0ULL; // matches no domain: the walk ended above it
+    u64 none = ~own->read[1] & X_P; // nor does this, a bit no domain has: there is no page table
     if (compat)
-        return engine_shared_compat_domain(va, own->read[1] & X_ADDR) | (directory & SHARED_COMPAT_KERNEL);
+        return engine_shared_compat_domain(va, own->read[1] & X_ADDR) | (directory & SHARED_COMPAT_KERNEL) | none;
     if (user_pt)
-        return engine_shared_user_pt_domain(va, own->read[1] & X_ADDR);
+        return engine_shared_user_pt_domain(va, own->read[1] & X_ADDR) | none;
     return own->read[2] & X_ADDR;
 }
 
+// Does view k keep marks for anything besides this row: a kernel domain, or another shared directory?
+static bool keeps_more(u32 k, int row) {
+    for (u32 i = 0; i < domain_keeper_count; i++)
+        if (domain_keepers[i].view == k)
+            return true;
+    for (u32 r = 0; r < shared_seen_used; r++) {
+        if ((int)r == row || shared_seen[r].keeper != k)
+            continue;
+        for (u32 d = 0; d < c0->shared_dir_count; d++)
+            if (c0->shared_dirs[d] == shared_seen[r].directory)
+                return true;
+    }
+    return false;
+}
+
 // Puts the code mark for a shared page on the keeper, choosing a new one if this one has stopped mapping the directory. Its zap then killed what it marked.
-static void shared_mark(int row, u64 va, View *v) {
+// 0 if it could not, as the page has just been taken away: nothing would tell when another comes in its place, so what was translated from it has to go.
+static u64 *shared_mark(int row, u64 va, View *v) {
     u64 directory = shared_seen[row].directory;
     View *k = &views[shared_seen[row].keeper];
     walk_any_tables = true; // it may be a dead process's, with its tables freed and poisoned
@@ -3280,17 +3782,22 @@ static void shared_mark(int row, u64 va, View *v) {
     walk_any_tables = false;
     u64 identity = shared_domain_of_walk(&own, va, directory);
     if (k->valid != 1 || identity != directory) {
-        k->keeper = 0;
+        if (!keeps_more(shared_seen[row].keeper, row)) // or a change to what else it keeps would no longer kill that
+            k->keeper = 0;
         shared_seen[row].keeper = (u32)(v - views);
         k = v;
         k->keeper = 1;
         own = x86_walk(k->cr3, va, 0, false);
         if (shared_domain_of_walk(&own, va, directory) != directory)
-            return; // the block's own page is gone from under it: its next use faults
+            return 0;
     }
     k->keeper = 1; // keepers_release_stale may have released it, and its slot may hold a new view since
+    if (!own.ok) // and shadow_slot would follow the missing entries
+        return 0;
     track_root(k, va, &own);
-    mark_x_slot(shadow_slot(k, va, &own, 0, 0));
+    u64 *slot = shadow_slot(k, va, &own, 0, 0);
+    mark_x_slot(slot);
+    return slot;
 }
 
 // Every view is a keeper or running: frees one for view_evict. A shared domain's keeper stays only while it maps the domain: once its tables
@@ -3463,6 +3970,7 @@ static inline void stack_check(void) {
 
 static void apic_timer_check(void);
 static void hv_stimer_check(void);
+static bool hv_stimer_due(void);
 static void hv_stimer_adopt_from_host(void);
 static void hv_drain_host_sync(void);
 static void hv_stimer_sync_reset(void);
@@ -3471,13 +3979,173 @@ static void apic_merge_host(void);
 static u32 apic_ready_vector(void);
 static void sync_host_irq(bool can_acknowledge);
 
+static bool windows_guest(void);
+
+// ---- Marking code ----
+// All of this with mon_lock held. Do the tables still say what w read, before the lock or before one of them was tracked? Another vCPU may have changed them since, and what was taken away for that would be
+// put back here, for good: a link to a table the guest no longer has in that place, marks that lie in there, and a key to another domain's code.
+static __attribute__((noinline)) bool walk_holds(u64 va, const Walk *w) {
+    Walk now = x86_walk(c->cr3, va, 16 | (c->cpl == 3 ? 4 : 0), true);
+    bool same = now.ok && now.leaf_level == w->leaf_level && !((now.gpa ^ w->gpa) & ~0xfffULL);
+    for (int level = 3; level > w->leaf_level; level--)
+        same = same && !((now.read[level] ^ w->read[level]) & X_ADDR);
+    return same;
+}
+
+// And if they said something else before they were tracked: away with the link on the way to va that is out of date.
+static __attribute__((noinline)) void unlink_outdated(View *v, u64 va) {
+    u8 mode = view_walk_mode(v->cpl);
+    if (mode)
+        va = (u32)va;
+    walk_any_tables = true;
+    Walk now = x86_walk_mode(v->cr3, va, 0, false, mode);
+    walk_any_tables = false;
+    u64 *table = (u64 *)(va >> 47 ? v->root1 : v->root0);
+    for (int level = 3; level > 0 && level >= now.leaf_level; level--) {
+        u64 *e = &table[(va >> (12 + 9 * level)) & 0x1ff];
+        if (!is_table_desc(*e))
+            return;
+        u32 child = pool_index((void *)IPA_TO_VA(*e & PTE_ADDR));
+        if (!(now.read[level] & X_P) || desc[child].guest_table != mirrored_table(v, &now, level)) {
+            zap_why = KILL_PT_TABLE;
+            zap_entry(e, &desc[pool_index(table)]);
+            return;
+        }
+        table = pool_page(child);
+    }
+}
+
+// Marks the page of code at va, for a change to its mapping to kill what was translated from it: in this view, or for the kernel's in the keeper of its domain, with the view's own way there and the key to it.
+// False if the tables no longer lead there as w says.
+static __attribute__((noinline)) bool mark_code(View *v, u64 va, const Walk *w) {
+    bool kernel = !is_legacy32() && !view_avx_disabled() && c->cpl == 0 && (va >> 47);
+    track_root(v, va, w);
+    ahead_mark(0);
+    if (smp && !walk_holds(va, w))
+        return false;
+    me->tracked_new = false;
+    View *keeper = v;
+    u64 *slot; // of the mark that kills
+    if (kernel && c->share_user) { // as for a shared user domain: only the keeper's marks kill, as this view may well be a process about to exit, which would take the kernel's translations with it
+        shadow_slot(v, va, w, 2, 0);
+        v->sees_shared = 1;
+        keeper = domain_keeper(w->read[3] & X_ADDR, v, va);
+        mark_x_slot(slot = shadow_slot(keeper, va, w, 0, 0));
+        view_kern_pml4_set(v, (u32)((va >> 39) & 0x1ff), 0x40000000u | (u32)((w->read[3] >> 12) & 0x3FFFFFFFu));
+    } else {
+        mark_x_slot(slot = shadow_slot(v, va, w, 0, 0));
+        if (kernel) // shared with other views: the domain's keeper must see writes to this mapping too
+            keeper = domain_keeper(w->read[3] & X_ADDR, v, va);
+        if (keeper != v)
+            mark_x_slot(shadow_slot(keeper, va, w, 0, 0));
+    }
+    if (!smp || !me->tracked_new || walk_holds(va, w)) {
+        ahead_mark(slot);
+        return true;
+    }
+    unlink_outdated(v, va);
+    if (keeper != v)
+        unlink_outdated(keeper, va);
+    return false;
+}
+
+// The same for a page of a user domain that several address spaces share: this view just needs its own path down to the shared directory or page table, so that a change above it reaches zap_entry.
+static __attribute__((noinline)) bool mark_shared(View *v, u64 va, const Walk *w, int row) {
+    u64 sdir = shared_seen[row].directory;
+    bool is_l2_user = !(sdir & (SHARED_COMPAT_TAG | SHARED_USER_PT_TAG));
+    track_root(v, va, w);
+    ahead_mark(0);
+    if (smp && !walk_holds(va, w))
+        return false;
+    shadow_slot(v, va, w, is_l2_user ? 1 : 0, 0);
+    v->sees_shared = 1;
+    u64 *slot = shared_mark(row, va, v);
+    if (is_l2_user) {
+        view_shared_slot_set(v, (u32)((va - SHARED_USER_BASE) >> 30), 0x40000000u | (u32)((sdir >> 12) & 0x3FFFFFFFu));
+    } else if (engine_shared_is_user_pt_domain(sdir)) {
+        for (u32 d = 0; d < c0->shared_dir_count; d++) {
+            if (c0->shared_dirs[d] == sdir) {
+                view_shared_pt_set(v, va, 0xC0000000u | d);
+                break;
+            }
+        }
+    }
+    if (smp && !walk_holds(va, w)) {
+        unlink_outdated(v, va);
+        return false;
+    }
+    ahead_mark(slot);
+    return slot != 0;
+}
+
+// Before the host translates rip: marks its page as it will have to be anyway. A new block is there for every vCPU as soon as the host is done, and while its page has no mark yet, a change to the mapping
+// doesn't take it away: others could run it, until this vCPU has come round to looking at the tables again, after having flushed for that very change. With the mark there first, it is killed like any other.
+// The mark can go while the host translates, by a change that then finds nothing to kill. So whoever takes one away tells the vCPU that goes by it (mark_gone), and the host, once it has the lock that every kill
+// needs too, looks before it lets anybody at the block (lockToPublish) and has it done all over again. Nor does it make one with an instruction that runs on into another page (next, once it has said so)
+// before that one is marked. False if the tables no longer say what w does. One vCPU alone needs none of this: nothing changes while the host works for it.
+static __attribute__((noinline)) bool mark_ahead(View *v, u64 rip, const Walk *w, int *shared, bool *need_shared_row, u64 next) {
+    u64 frame = w->gpa & ~0xfffULL, va = rip & ~0xfffULL;
+    ahead_mark(0);
+    ahead_mark_next(0, 0);
+    if (!smp || !is_ram(w->gpa))
+        return true;
+    u32 pt_seq = __atomic_load_n(&pt_write_seq, __ATOMIC_ACQUIRE), evict_seq = __atomic_load_n(&shadow_evict_seq, __ATOMIC_ACQUIRE);
+    if (!next && !*need_shared_row && me->last_x_view == c->view + 1 && me->last_x_va == va && me->last_x_gpa == frame && me->last_x_slot && pt_seq == me->last_x_pt_seq &&
+        evict_seq == me->last_x_evict_seq) {
+        ahead_mark((const u64 *)me->last_x_slot);
+        if (__atomic_load_n(&shadow_evict_seq, __ATOMIC_SEQ_CST) == evict_seq) // without a lock, so either this sees that a mark has gone, or who took it sees that this vCPU goes by it
+            return true;
+    }
+    c->req_r[1] = 0; // as if the host had read just this page
+    c->req_r[2] = frame | 1;
+    c->req_r[3] = 0;
+    if (next || *need_shared_row || *shared >= 0 || !(c0->mon_fast & 4u) || !all_in_place(v, rip, w)) {
+        mon_lock();
+        me->lock_site = 3;
+        pool_reclaim();
+        if (*need_shared_row) {
+            *shared = shared_row(w, v, rip);
+            *need_shared_row = false;
+        }
+        bool marked = *shared >= 0 ? mark_shared(v, rip, w, *shared) : mark_code(v, rip, w);
+        if (marked && next) {
+            const u64 *slot = (const u64 *)c->ahead_slot, *slot_next = 0;
+            Walk after = x86_walk(c->cr3, next, 16 | (c->cpl == 3 ? 4 : 0), true);
+            if (after.ok) { // or the host finds out itself that it has gone
+                marked = *shared >= 0 ? mark_shared(v, next, &after, *shared) : mark_code(v, next, &after);
+                slot_next = (const u64 *)c->ahead_slot;
+            }
+            ahead_mark(slot);
+            if (slot_next)
+                ahead_mark_next(slot_next, next);
+            marked = marked && (*slot & PTE_X_MARK); // the second page may have had to make room
+        }
+        pt_seq = __atomic_load_n(&pt_write_seq, __ATOMIC_ACQUIRE);
+        evict_seq = __atomic_load_n(&shadow_evict_seq, __ATOMIC_ACQUIRE);
+        mon_unlock();
+        c->stat_marks_ahead++;
+        if (!marked)
+            return false;
+    }
+    me->last_x_view = c->view + 1;
+    me->last_x_va = va;
+    me->last_x_gpa = frame;
+    me->last_x_slot = c->ahead_slot;
+    me->last_x_pt_seq = pt_seq;
+    me->last_x_evict_seq = evict_seq;
+    return true;
+}
+
 static u64 translate_here(u64 rip, u64 site, u32 kind, bool single) {
     stack_check();
     if (is_legacy32())
         rip = (u32)rip;
     me->last_tr_single = false;
-    u32 attempts = 0;
+    u32 attempts = 0, lost = 0;
+    u64 next_page = 0; // the block runs on into it
     bool no_busy = false;
+    if (!single && rip == me->passed_rip) // from its beginning again
+        me->passed_rip = ~0ULL;
 again:;
     View *v = view_current();
     if (!single) {
@@ -3546,7 +4214,9 @@ again:;
     }
     if (c->hybrid && !is_ram(w.gpa))
         stop(STOP_FALLBACK, rip, FB_FETCH_NOT_RAM, w.gpa, 0);
-    if (c->hybrid && (c->dr[7] & 0xffULL)) {
+    if (__builtin_expect(__atomic_load_n(&c0->code_stop_count, __ATOMIC_ACQUIRE) != 0, 0) && is_ram(w.gpa))
+        code_stops_on(rip, w.gpa);
+    if (c->hybrid && (c->dr[7] & 0xffULL) && (!me->debug_on || debug_needs_qemu())) {
         for (u32 i = 0; i < 4; i++) {
             if (!((c->dr[7] >> (i * 2)) & 3ULL))
                 continue;
@@ -3560,8 +4230,10 @@ again:;
     bool need_shared_row = false;
     bool take_pre_lock = false;
     if (!single && c->share_user && !is_legacy32() && !view_avx_disabled()) {
-        bool compat_shared = c->compat && engine_shared_compat_address(rip) && w.leaf_level <= 0;
-        bool user64_shared = !c->compat && c->cpl == 3 && engine_shared_user_address(rip) && w.leaf_level <= 1;
+        // Windows gives every process tables of its own for all of user space, so no directory is ever shared there and there is no need to ask, with the lock, for each request.
+        bool ask = !((c0->mon_fast & 1u) && (windows_guest() || (c0->mon_fast & 0x10000u))); // (the last is for tests)
+        bool compat_shared = ask && c->compat && engine_shared_compat_address(rip) && w.leaf_level <= 0;
+        bool user64_shared = ask && !c->compat && c->cpl == 3 && engine_shared_user_address(rip) && w.leaf_level <= 1;
         bool kern64_shared = !c->compat && c->cpl == 0 && (rip >> 47);
         if (compat_shared) {
             take_pre_lock = true;
@@ -3601,6 +4273,11 @@ again:;
     if (take_pre_lock) {
         mon_lock();
         me->lock_site = 2;
+        track_root(v, rip, &w);
+        if (smp && !walk_holds(rip, &w)) {
+            mon_unlock();
+            goto again;
+        }
         shared = shared_row(&w, v, rip);
         need_shared_row = false;
         if (!is_legacy32() && !c->tr_flushed && !view_avx_disabled()) {
@@ -3648,10 +4325,14 @@ again:;
                         // will hit on subsequent indirect calls/returns; otherwise let HC_TRANSLATE populate v->hash_va.
                         if (site || el0_cached) {
                             pool_reclaim();
-                            track_root(v, rip, &w);
                             int track_lvl = is_kern_shared ? 2 : (is_l2_user ? 1 : 0);
                             shadow_slot(v, rip, &w, track_lvl, 0);
                             v->sees_shared = 1;
+                            if (smp && !is_kern_shared && !walk_holds(rip, &w)) { // a table on the way that has only been tracked now
+                                unlink_outdated(v, rip);
+                                mon_unlock();
+                                goto again;
+                            }
                             mon_unlock();
                             if (site)
                                 link_here(site, kind, arm, rip);
@@ -3663,9 +4344,60 @@ again:;
         }
         mon_unlock();
     }
+    // Any other way to a PFN-shared block that is live already: indirect calls, returns, links from other pages and keys. Two in five requests of a boot. The
+    // host would find the same block, after queueing for the translator, and put it in this view's table.
+    if (!single && c0->hash_fill && (c->hybrid || c0->pt_free_anywhere) && !c->tr_flushed && !view_avx_disabled() && !is_legacy32() && c->cpl == 3 &&
+        shared < 0 && !need_shared_row && is_ram(w.gpa) && (w.gpa >> 12) <= 0x00FFFFFFULL) {
+        u64 fgpa = w.gpa & ~0xfffULL, pfn = fgpa >> 12;
+        u32 key = KEY_PFN_USER | (c->compat ? KEY_PFN_COMPAT : 0u) | (u32)pfn, block = 0;
+        u64 arm = (__atomic_load_n(&page_info[pfn], __ATOMIC_ACQUIRE) & PI_CODE) ? shared_hash_find(key, rip, &block) : 0;
+        const BlockEntry *to = (const BlockEntry *)PRIV(OFF_BLOCKS) + block;
+        BlockEntry *from = arm && site && kind ? find_block(site) : 0;
+        bool same_page = from && from->key == key && (from->rip & ~0xfffULL) == (rip & ~0xfffULL); // a link is all it takes, below
+        if (arm && !same_page && to->rip == rip && to->key == key && PRIV_VA + OFF_CC + (u64)to->arm_off * 4ULL == arm) {
+            if ((c0->mon_fast & 2u) && page_in_place(v, rip, fgpa, &(Fill){arm, key, block})) {
+                c->stat_fills_here++;
+                c->stat_mon_less[0]++;
+                if (site && kind)
+                    link_here(site, kind, arm, rip);
+                return arm;
+            }
+            bool filled = false, moved = false, held_by_peer = false;
+            mon_lock();
+            me->lock_site = 3;
+            for (u32 cpu = 0; smp && cpu < c0->vcpu_count; cpu++) {
+                MonCpu *m = (MonCpu *)(PRIV_VA + OFF_MON_CPU + cpu * CTX_SLOT);
+                if (m != me && __atomic_load_n(&m->smc_held, __ATOMIC_ACQUIRE) == fgpa + 1)
+                    held_by_peer = true; // see below: it writes to this frame first
+            }
+            if (!held_by_peer && (page_info[pfn] & PI_CODE)) {
+                pool_reclaim();
+                moved = !mark_code(v, rip, &w);
+                filled = !moved && view_fill(c->view, rip, arm, key, block);
+                if (filled) {
+                    me->last_x_view = c->view + 1;
+                    me->last_x_va = rip & ~0xfffULL;
+                    me->last_x_gpa = fgpa;
+                    me->last_x_slot = c->ahead_slot;
+                    me->last_x_pt_seq = __atomic_load_n(&pt_write_seq, __ATOMIC_ACQUIRE);
+                    me->last_x_evict_seq = __atomic_load_n(&shadow_evict_seq, __ATOMIC_ACQUIRE);
+                }
+            }
+            mon_unlock();
+            if (moved)
+                goto again;
+            if (filled) {
+                c->stat_fills_here++;
+                if (site && kind)
+                    link_here(site, kind, arm, rip);
+                return arm;
+            }
+            c->stat_fills_refused++;
+        }
+    }
     // Lock-free EL1 fast path for same-page direct links inside PFN-shared Windows DLLs:
     // avoids HC_TRANSLATE + global translatorLock when target is already live in OFF_SHARED_HASH.
-    if (!single && c->hybrid && !c->tr_flushed && !view_avx_disabled() &&
+    if (!single && (c->hybrid || c0->pt_free_anywhere) && !c->tr_flushed && !view_avx_disabled() &&
         site != 0 && kind != 0 && is_ram(w.gpa)) {
         bool is_leg32_kern = is_legacy32() && c->cpl == 0 && (u32)rip >= 0x80000000u;
         u64 fgpa = w.gpa & ~0xfffULL;
@@ -3688,6 +4420,10 @@ again:;
                                     me->last_x_gpa == fgpa &&
                                     __atomic_load_n(&pt_write_seq, __ATOMIC_ACQUIRE) == me->last_x_pt_seq &&
                                     __atomic_load_n(&shadow_evict_seq, __ATOMIC_ACQUIRE) == me->last_x_evict_seq);
+                    if (!tracked && (c0->mon_fast & 2u) && !is_legacy32() && page_in_place(v, rip, fgpa, 0)) {
+                        tracked = true;
+                        c->stat_mon_less[1]++;
+                    }
                     if (!tracked) {
                         mon_lock();
                         me->lock_site = 3;
@@ -3701,14 +4437,7 @@ again:;
                         }
                         if (!held_by_peer && (page_info[pfn] & PI_CODE)) {
                             pool_reclaim();
-                            track_root(v, rip, &w);
-                            mark_x_slot(shadow_slot(v, rip, &w, 0, 0));
-                            bool moved = false;
-                            if (smp) {
-                                Walk now = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
-                                moved = !now.ok || (now.gpa & ~0xfffULL) != fgpa;
-                            }
-                            if (moved) {
+                            if (!mark_code(v, rip, &w)) {
                                 mon_unlock();
                                 goto again;
                             }
@@ -3716,6 +4445,7 @@ again:;
                                 me->last_x_view = c->view + 1;
                                 me->last_x_va = fva;
                                 me->last_x_gpa = fgpa;
+                                me->last_x_slot = c->ahead_slot;
                                 me->last_x_pt_seq = __atomic_load_n(&pt_write_seq, __ATOMIC_ACQUIRE);
                                 me->last_x_evict_seq = __atomic_load_n(&shadow_evict_seq, __ATOMIC_ACQUIRE);
                                 tracked = true;
@@ -3752,6 +4482,11 @@ again:;
             mon_unlock();
         }
     }
+    if (single) { // nobody else will find it
+        ahead_mark(0);
+        ahead_mark_next(0, 0);
+    } else if (!mark_ahead(v, rip, &w, &shared, &need_shared_row, next_page)) // before the arguments: it may have calls of its own to make
+        goto unmarked;
     c->req_a[0] = c->view;
     c->req_a[1] = rip;
     c->req_a[2] = site;
@@ -3759,9 +4494,21 @@ again:;
     // rip is an x86 boundary with all state in place: while another vCPU holds the translator, an interrupt may be
     // taken here instead of waiting for it, and the instruction asks again on return.
     bool may_busy = c->hybrid && smp && !single && !no_busy && (c->rflags_sys & RF_IF) && rip != c->irq_shadow_rip;
-    c->req_a[4] = (u64)single | (may_busy ? 2 : 0);
+    c->req_a[4] = (u64)single | (may_busy ? 2 : 0) | (single && me->one ? 4 : 0);
     c->req_a[5] = c->cr3;
     hostcall(HC_TRANSLATE);
+    if (c->req_r[3] == TR_UNMARKED && !c->req_r[0] && !c->req_r[1]) {
+        next_page = c->req_r[2] ? c->req_r[2] & ~1ULL : next_page;
+        if (!c->req_r[2])
+            c->stat_ahead_lost++;
+    unmarked:
+        if (++lost > 4) { // somebody keeps changing the mapping: one instruction from a one-off block is progress
+            single = true;
+            site = 0;
+            kind = 0;
+        }
+        goto again;
+    }
     if (may_busy && c->req_r[3] == TR_BUSY && !c->req_r[0] && !c->req_r[1]) {
         apic_merge_host();
         apic_timer_check();
@@ -3793,6 +4540,8 @@ again:;
     }
     if (single) {
         me->last_tr_single = true;
+        if (me->one)
+            one_built(c->req_r[0]);
         return c->req_r[0]; // runs once and stays unregistered: nothing to protect, and its page must stay writable
     }
     if (c->req_r[0] && !c->req_r[3] && !need_shared_row && (c->req_r[2] & 1)) {
@@ -3803,6 +4552,10 @@ again:;
             __atomic_load_n(&pt_write_seq, __ATOMIC_ACQUIRE) == me->last_x_pt_seq &&
             __atomic_load_n(&shadow_evict_seq, __ATOMIC_ACQUIRE) == me->last_x_evict_seq)
             return c->req_r[0];
+    }
+    if (c->req_r[0] && (c0->mon_fast & 4u) && shared < 0 && !need_shared_row && all_in_place(v, rip, &w)) {
+        c->stat_mon_less[2]++;
+        return c->req_r[0];
     }
     mon_lock();
     me->lock_site = 3;
@@ -3846,75 +4599,40 @@ again:;
     if (!c->req_r[0]) { // the host refused until the frame was protected, which it is now
         mon_unlock();
         if (++attempts >= 8) { // a writer keeps opening it: one instruction from a one-off block is progress
+            u32 hits = me->exec_on ? code_hits(rip) : 0;
+            if (hits && !(c->rflags_sys & RF_RF)) { // which doesn't ask
+                code_break(rip, hits);
+                return c->elr;
+            }
             single = true;
             site = 0;
             kind = 0;
         }
         goto again;
     }
-    if (need_shared_row) {
+    if (need_shared_row) { // (with one vCPU)
         shared = shared_row(&w, v, rip);
         need_shared_row = false;
     }
-    track_root(v, rip, &w);
     u64 page1_va = (c->req_r[0] && c->req_r[3])
                        ? c->req_r[1]
                        : (is_legacy32() ? (u32)((rip & ~0xfffULL) + 4096) : ((rip & ~0xfffULL) + 4096));
-    if (shared >= 0) { // this view just needs its own path down to the shared directory/PT slot, so a change above it reaches zap_entry
-        u64 sdir = shared_seen[shared].directory;
-        bool is_l2_user = !(sdir & (SHARED_COMPAT_TAG | SHARED_USER_PT_TAG));
-        int track_lvl = is_l2_user ? 1 : 0;
-        shadow_slot(v, rip, &w, track_lvl, 0);
-        v->sees_shared = 1;
-        shared_mark(shared, rip, v);
+    bool gone; // a page couldn't be marked, as the tables say something else by now
+    if (shared >= 0) {
+        gone = !mark_shared(v, rip, &w, shared);
         if (c->req_r[3])
-            shared_mark(shared, page1_va, v);
-        if (is_l2_user) {
-            view_shared_slot_set(v, (u32)((rip - SHARED_USER_BASE) >> 30),
-                0x40000000u | (u32)((sdir >> 12) & 0x3FFFFFFFu));
-        } else if (engine_shared_is_user_pt_domain(sdir)) {
-            for (u32 d = 0; d < c0->shared_dir_count; d++) {
-                if (c0->shared_dirs[d] == sdir) {
-                    view_shared_pt_set(v, rip, 0xC0000000u | d);
-                    break;
-                }
-            }
-        }
-    } else if (!is_legacy32() && !view_avx_disabled() && c->share_user && c->cpl == 0 && (rip >> 47)) {
-        // As for a shared user domain: only the keeper's marks kill, as this view may well be a process about to exit, which would take the kernel's translations with it.
-        shadow_slot(v, rip, &w, 2, 0);
-        v->sees_shared = 1;
-        View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
-        mark_x_slot(shadow_slot(keeper, rip, &w, 0, 0));
-        if (c->req_r[3]) {
-            u64 next = page1_va;
-            Walk w2 = x86_walk(c->cr3, next, 0, false);
-            if (w2.ok)
-                mark_x_slot(shadow_slot(keeper, next, &w2, 0, 0));
-        }
-        view_kern_pml4_set(v, (u32)((rip >> 39) & 0x1ff),
-            0x40000000u | (u32)((w.read[3] >> 12) & 0x3FFFFFFFu));
+            gone |= !shared_mark(shared, page1_va, v);
     } else {
-        mark_x_slot(shadow_slot(v, rip, &w, 0, 0));
-        if (!is_legacy32() && !view_avx_disabled() && c->cpl == 0 && (rip >> 47)) { // shared with other views: the domain's keeper must see writes to this mapping too
-            View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
-            if (keeper != v)
-                mark_x_slot(shadow_slot(keeper, rip, &w, 0, 0));
-        }
+        gone = !mark_code(v, rip, &w);
         if (c->req_r[3]) { // a straddling instruction: a change to the next page's mapping must invalidate this block as well
-            u64 next = page1_va;
-            Walk w2 = x86_walk(c->cr3, next, 0, false);
-            if (w2.ok) {
-                track_root(v, next, &w2);
-                mark_x_slot(shadow_slot(v, next, &w2, 0, 0));
-            }
+            Walk next = x86_walk(c->cr3, page1_va, 0, false);
+            gone |= !next.ok || !mark_code(v, page1_va, &next);
         }
     }
     if (smp) {
         // The host read tables with nothing protecting them, and a frame's mark may have gone since. From here a store or remap finds this block, and anything earlier
-        // shows now: look again, and if it moved or the frame needed marking again, what was translated may be stale.
-        Walk now = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
-        bool moved = !now.ok || (now.gpa & ~0xfffULL) != (c->req_r[2] & ~1ULL);
+        // shows now: if it moved or the frame needed marking again, what was translated may be stale.
+        bool moved = gone || (w.gpa & ~0xfffULL) != (c->req_r[2] & ~1ULL);
         if (c->req_r[3]) { // a block that runs onto the next page
             u64 next_va = page1_va;
             Walk next = x86_walk(c->cr3, next_va, 16 | (c->cpl == 3 ? 4 : 0), false);
@@ -3943,6 +4661,7 @@ again:;
         me->last_x_view = c->view + 1;
         me->last_x_va = rip & ~0xfffULL;
         me->last_x_gpa = c->req_r[2] & ~1ULL;
+        me->last_x_slot = c->ahead_slot;
         me->last_x_pt_seq = __atomic_load_n(&pt_write_seq, __ATOMIC_ACQUIRE);
         me->last_x_evict_seq = __atomic_load_n(&shadow_evict_seq, __ATOMIC_ACQUIRE);
     }
@@ -4105,7 +4824,7 @@ static void zap_entry(u64 *e, const ShadowDesc *d) {
         }
         if (v & PTE_X_MARK) {
             desc[pool_index(e)].xmark_count--;
-            __atomic_fetch_add(&shadow_evict_seq, 1, __ATOMIC_RELEASE);
+            mark_gone(e);
             if (!evicting) {
                 mmu_xmark_zap(v, d->view);
                 bool unmoved = false;
@@ -4219,10 +4938,11 @@ static void zap_entry(u64 *e, const ShadowDesc *d) {
             hostcall(HC_VIEW_FORGET);
             // Reset return stack only for the affected view instead of all 512 views across all vCPUs.
             u32 ngen = __atomic_add_fetch(&views[d->view].rs_gen, 1, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&c0->code_moves, 1, __ATOMIC_RELEASE);
             if (d->view == c->view) {
                 c->x[R_RS] = c->rs_top;
                 me->rs_saved[d->view] = c->rs_top;
-                me->rs_gen_seen[d->view] = ngen;
+                me->rs_gen_seen[d->view] = ngen + me->rs_resets;
             }
         }
         zap_table(pool_index((void *)IPA_TO_VA(v & PTE_ADDR)));
@@ -4347,6 +5067,20 @@ static inline bool pt_flood_decision(ShadowDesc *d, bool nobody_home) {
         c->stat_mmu_flood_decisions[cause * 2 + (views[d->view].keeper != 0)]++;
     }
     return true;
+}
+
+// What it will say, without counting the store.
+static inline bool pt_flood_ahead(const ShadowDesc *d, bool nobody_home) {
+    if (!(d->level < 3 && d->parent))
+        return false;
+    bool has_code = c->hybrid && d->level == 0 && d->xmark_count > 0, keeper = views[d->view].keeper;
+    u32 writes = d->writes + 1, nh_limit = has_code ? 32u : c->nobody_home_flood_writes;
+    bool threshold = writes > (has_code ? 128u : PT_FLOOD_WRITES);
+    if (c->keeper_inactive_guard && nobody_home && keeper && !threshold)
+        return false;
+    if (nobody_home && !keeper && nh_limit && writes <= nh_limit)
+        return false;
+    return threshold || nobody_home;
 }
 
 // When a vCPU in a 32-bit kernel (compatibility mode, CPL 0) clears a present page-directory-pointer entry (1 GB) of
@@ -4507,6 +5241,10 @@ static void pt_slot_changed_ex(u64 gpa_slot, bool same64, bool exec_same64,
                         if (!next)
                             page_info[fr] &= ~PI_PT;
                         continue;
+                    }
+                    if ((c0->mon_fast & 64u) && !v->stale_pin) { // another vCPU still has it at hand: it goes with the last of them, and its number is free for the program's next run
+                        v->stale_pin = 1;
+                        __atomic_fetch_add(&pin_stale_count, 1, __ATOMIC_RELEASE);
                     }
                 }
                 // Repeated writes to an inactive root (e.g. a freed PML4 reused as user data or kernel pool) flood-drop the view.
@@ -4725,7 +5463,7 @@ static void pt_slot_changed(u64 gpa);
 // A store across a page boundary with a tracked frame on either side. Boots do hundreds of these, mostly file data landing on frames once
 // used as tables. Both pages are checked first, so a fault leaves memory as it was.
 static void pt_split_store(u64 ea, const ArmAccess *a, u64 val) {
-    u64 here = rip_here(c->elr), second = (ea | 0xfff) + 1;
+    u64 second = (ea | 0xfff) + 1;
     u32 access = 2 | (c->cpl == 3 ? 4 : 0), first = 4096 - (u32)(ea & 0xfff);
     Walk w1 = x86_walk(c->cr3, ea, access, true);
     if (w1.ok) {
@@ -4741,14 +5479,14 @@ static void pt_split_store(u64 ea, const ArmAccess *a, u64 val) {
             return;
         }
         if (!w2.ok && w2.fault_err != ~0u) {
-            raise_pf(second, w2.fault_err, here);
+            raise_pf(second, w2.fault_err, x86_here());
             return;
         }
     } else if (w1.fault_err != ~0u) {
-        raise_pf(ea, w1.fault_err, here);
+        raise_pf(ea, w1.fault_err, x86_here());
         return;
     }
-    stop(STOP_UNSUPPORTED, here, 5, ea, c->esr); // code on one side, a device or a non-canonical address: TCG has the whole of it
+    stop(STOP_UNSUPPORTED, x86_here(), 5, ea, c->esr); // code on one side, a device or a non-canonical address: TCG has the whole of it
 }
 
 static void pt_write_range(u64 gpa, const u8 *buf, u32 len) {
@@ -4899,7 +5637,7 @@ static bool try_emulate_pt_wide_store(u64 far) {
     Walk w1 = x86_walk(c->cr3, ea, access, true);
     if (!w1.ok) {
         if (w1.fault_err != ~0u) {
-            raise_pf(ea, w1.fault_err, rip_here(c->elr));
+            raise_pf(ea, w1.fault_err, x86_here());
             mon_unlock();
             return true;
         }
@@ -4910,7 +5648,7 @@ static bool try_emulate_pt_wide_store(u64 far) {
         w2 = x86_walk(c->cr3, second, access, true);
         if (!w2.ok) {
             if (w2.fault_err != ~0u) {
-                raise_pf(second, w2.fault_err, rip_here(c->elr));
+                raise_pf(second, w2.fault_err, x86_here());
                 mon_unlock();
                 return true;
             }
@@ -4972,6 +5710,57 @@ static inline bool apic_host_any_relaxed(void) {
             __atomic_load_n(&aeoi64[1], __ATOMIC_RELAXED) |
             __atomic_load_n(&aeoi64[2], __ATOMIC_RELAXED) |
             __atomic_load_n(&aeoi64[3], __ATOMIC_RELAXED)) != 0ULL;
+}
+WAITING void wait_for_wake(u64 until) { // in a halted vCPU: until something wants it, or this time
+    while (!apic_host_any_relaxed() &&
+           !__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
+           !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED) &&
+           RSR(cntvct_el0) < until)
+        __asm__ volatile("yield");
+}
+
+// ---- Waiting for an interrupt in here: whoever has one for this vCPU leaves it and needs to do no more. See engine_ctx_wake ----
+static void wait_open(void) {
+    if (c->wake_ways)
+        __atomic_store_n(&c->hlt_poll, 1, __ATOMIC_SEQ_CST);
+}
+// After this others kick again, and the caller has to look once more at what they have left until now.
+static void wait_close(void) {
+    if (!c->wake_ways)
+        return;
+    u32 leaving = __atomic_and_fetch(&c->hlt_poll, ~1u, __ATOMIC_SEQ_CST);
+    while (leaving) { // a vCPU in the middle of ipi_to_waiting: this one must not take its APIC to the host before that is done
+        __asm__ volatile("yield");
+        leaving = __atomic_load_n(&c->hlt_poll, __ATOMIC_ACQUIRE);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+// An interrupt for other vCPUs that all wait like that: done without a call to the host. False if one doesn't, and then nothing has been done for any of them.
+static bool ipi_to_waiting(u64 mask, u32 vector) {
+    if (!c->wake_ways)
+        return false;
+    u64 held = 0;
+    for (u64 left = mask; left; left &= left - 1) {
+        u32 i = (u32)__builtin_ctzll(left);
+        EngineCtx *to = (EngineCtx *)(PRIV_VA + OFF_CTX + (u64)i * CTX_SLOT);
+        u32 state = __atomic_load_n(&to->hlt_poll, __ATOMIC_RELAXED);
+        while ((state & 1) && !__atomic_compare_exchange_n(&to->hlt_poll, &state, state + 2, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+        }
+        if (!(state & 1))
+            break;
+        held |= 1ULL << i;
+    }
+    bool all = held == mask;
+    for (u64 left = held; left; left &= left - 1) {
+        EngineCtx *to = (EngineCtx *)(PRIV_VA + OFF_CTX + (u64)__builtin_ctzll(left) * CTX_SLOT);
+        if (all) { // as engine_ctx_post_vector_ex does
+            __atomic_fetch_or(&to->apic_host_irr[vector / 32], 1u << (vector & 31), __ATOMIC_SEQ_CST);
+            __atomic_store_n(&to->apic_irr_pending, 1, __ATOMIC_SEQ_CST);
+        }
+        __atomic_fetch_sub(&to->hlt_poll, 2, __ATOMIC_SEQ_CST);
+    }
+    c->stat_ipi_direct += all;
+    return all;
 }
 
 static void apic_merge_host(void) {
@@ -5306,7 +6095,7 @@ static bool vapic_write_reg(u32 reg, u64 val, bool is_msr) {
                     }
                 }
                 if (matched) {
-                    if (remote_mask) {
+                    if (remote_mask && !ipi_to_waiting(remote_mask, vec)) {
                         c->req_a[0] = remote_mask;
                         c->req_a[1] = vec;
                         hostcall(HC_APIC_KICK);
@@ -5381,18 +6170,41 @@ static void vapic_write(u32 off, u32 v) {
 // ---- Faults ----
 // Mask virtual IRQs while software-stepping one ARM instruction in EL0: otherwise a pending IRQ
 // (e.g. from another vCPU's boundary kick) is taken before ELR_EL1 executes, livelocking ELR.
+// MDSCR_EL1 costs 41 ns to write and a breakpoint register 3, so breakpoints stay allowed (MDE) and only their own enable bits change.
+#define MDSCR_SS 1u
+#define MDSCR_MDE (1u << 15)
+#define EACH_BP(X) X(0) X(1) X(2) X(3) X(4) X(5)
+enum { MAX_BPS = 6 };
+static void bp_on(const u64 *at, u32 n) { // stop EL0 before it runs any of these instructions
+    for (u32 i = 0; i < n; i++)
+        switch (i) {
+#define X(i)                                                              \
+    case i:                                                               \
+        WSR(dbgbvr##i##_el1, at[i]);                                      \
+        WSR(dbgbcr##i##_el1, (0xFu << 5) | (2u << 1) | 1u); /* EL0 only */ \
+        break;
+            EACH_BP(X)
+#undef X
+        }
+    me->bps_on = n;
+    c->spsr = (c->spsr & ~(SPSR_SS | (1ULL << 9))) | SPSR_I;
+}
 static inline void bp_off(void) {
-    if (me->hw_bp_active) {
-        WSR(dbgbcr0_el1, 0);
-        WSR(mdscr_el1, 0);
-        me->hw_bp_active = false;
-        c->spsr &= ~SPSR_I;
-    }
+    for (u32 i = 0; i < me->bps_on; i++)
+        switch (i) {
+#define X(i)                     \
+    case i:                      \
+        WSR(dbgbcr##i##_el1, 0); \
+        break;
+            EACH_BP(X)
+#undef X
+        }
+    me->bps_on = 0;
 }
 static void step_on(void) {
     c->spsr |= SPSR_SS | SPSR_I;
     if (!c->stepping) { // MDSCR_EL1.SS with SPSR.SS clear would trap at once, so it is only on while stepping
-        WSR(mdscr_el1, 1);
+        WSR(mdscr_el1, MDSCR_MDE | MDSCR_SS);
         c->stepping = 1;
     }
 }
@@ -5400,7 +6212,7 @@ static void step_off(void) {
     bp_off();
     c->spsr &= ~(SPSR_SS | SPSR_I);
     if (c->stepping) {
-        WSR(mdscr_el1, 0);
+        WSR(mdscr_el1, MDSCR_MDE);
         c->stepping = 0;
     }
 }
@@ -5862,6 +6674,78 @@ static inline void mirror_unlink_locked(u32 fr, u32 idx) {
     d->prev_mirror = 0;
 }
 
+static inline void note_pt_kind(u32 how, u64 old, u64 next) {
+    const u64 sw = (0x7FFULL << 52) | (0x7ULL << 9);
+    u64 changed = old ^ next;
+    u32 what = !(old & X_P) ? (next & X_P ? 1u : 0u) : !(next & X_P) ? 2u : !(changed & ~sw) ? 3u : !(changed & ~(sw | X_A | X_D)) ? 4u : 5u;
+    c->stat_pt_kind[how][what]++;
+    me->pt_kind = (u8)(how * 6u + what + 1u);
+}
+
+// May this change to an entry be made without a lock? See handle_data_abort_pt_write_concurrent.
+static inline bool pt_store_free(u64 old, u64 next) {
+    const u64 sw = (0x7FFULL << 52) | (0x7ULL << 9);
+    if (!(next & X_P) || (next & 0x000FFF0000000000ULL) || (next & X_ADDR) < 0x1000ULL || (next & X_ADDR) >= c->ram_size)
+        return false;
+    return old & X_P ? !((old ^ next) & ~sw) : c0->pt_fill_free != 0;
+}
+
+// Windows clears the accessed bit of each page of a working set every few seconds, to see what is still in use. For a page of code that means giving up its blocks in this
+// view, under the monitor lock, only for the next jump to it to find them all again and to set the bit. A processor may set the bit of a present entry at any time, as
+// if it had just walked to it, so that is what happens here at once: the store goes in with the bit still set. Not every time: one in eight clears it, or a page of code
+// that nobody runs any more would look used for ever.
+static inline bool age_kept(u64 old, u64 next) {
+    const u64 sw = (0x7FFULL << 52) | (0x7ULL << 9);
+    return (old & next & X_P) && (old & ~next & X_A) && !((old ^ next) & ~(sw | X_A)) && (next & X_ADDR) < c->ram_size &&
+           (__atomic_load_n(&page_info[(next & X_ADDR) >> 12], __ATOMIC_RELAXED) & PI_CODE) && c0->pt_age_keep && (++me->age_turn & 7u);
+}
+
+// An entry has just become present, and in three cases out of four the page is used next: Windows takes a page fault, puts the page in and returns to what faulted. So its
+// shadow entry goes in right away and saves that second fault, as if the processor had walked to it early, which it may do for any present entry. Only where the shadow
+// table is there already: in this view for an address of the kernel's, in the user mode view of the same address space for one of the program's.
+// With mon_read_lock held. The mirror lock also waits for whoever emptied the entry and may still be dropping what stood for it.
+static void fill_stored(u32 fr, u32 slot_i, const u64 *slot8) {
+    mirror_lock_acquire(mirror_lock_bucket(fr));
+    u32 peer = __atomic_load_n(&views[c->view].ring_peer, __ATOMIC_ACQUIRE), seen = 0;
+    for (u32 it = mirror_head[fr]; it && seen < 8; it = desc[it - 1u].next_mirror, seen++) {
+        ShadowDesc *d = &desc[it - 1u];
+        if (d->level || !d->parent)
+            break;
+        bool user = !(d->va_base >> 47);
+        if (d->view + 1u != (user ? peer : c->view + 1u))
+            continue;
+        const View *v = &views[d->view];
+        if (v->valid != 1 || v->cr3 != views[c->view].cr3 || (user && (v->cpl & 3u) != 3u))
+            break;
+        u64 va = d->va_base + ((u64)slot_i << 12), *slot = &pool_page(it - 1u)[slot_i];
+        pt_lock_acquire_one(pt_lock_bucket(d->view, va >> 21));
+        if (!*slot && (__atomic_load_n(slot8, __ATOMIC_ACQUIRE) & (X_P | X_A)) == (X_P | X_A)) {
+            bool any = walk_any_tables;
+            walk_any_tables = true; // no table outside RAM is worth stopping for here
+            Walk w = x86_walk(c->cr3, va, user ? 4u : 0u, true);
+            walk_any_tables = any;
+            u64 gpa = w.gpa & ~0xfffULL;
+            u8 pi = w.ok && gpa < c->ram_size ? __atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE) : 0;
+            if (w.ok && !w.leaf_level && w.leaf == slot8 && (pi & (PI_RAM | PI_DIRECT)) == PI_RAM) { // a device's address can also be below the top of RAM
+                bool writable = (w.write || (!user && !(c->cr0 & (1ULL << 16)))) && w.dirty && !(pi & (PI_CODE | PI_PT));
+                u32 rnode = writable ? rmap_node_alloc_try() : 0;
+                if (!writable || rnode) {
+                    *slot = gpa | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (writable ? AP_RW : AP_RO);
+                    if (writable)
+                        rmap_insert_node_desc(gpa, slot, rnode, d);
+                    if (d->writes) // a table whose entries are put to use, as after a fault
+                        d->writes = 0;
+                    __asm__ volatile("dsb ishst" : : : "memory");
+                    c->stat_pt_store_fills++;
+                }
+            }
+        }
+        pt_locks_release_all();
+        break;
+    }
+    mirror_lock_release();
+}
+
 static inline void l0_scan_page(const u64 *t, bool *has_xmark, bool *has_rw) {
     u64 or_all = 0, any_rw = 0;
     for (u32 j = 0; j < 512u; j++) {
@@ -5887,7 +6771,8 @@ static void l0_deferred_cleanup(u32 idx, bool has_rw) {
 
 // Concurrent PI_PT 64-bit guest page-table write (plain aligned 8B store / 64-bit CAS / SWP / LSE).
 // Supports:
-//   - Level-0 (PT) leaf updates + concurrent pt_flood / nobody_home L0 unshadow (when zero PTE_X_MARK),
+//   - Level-0 (PT) leaf updates, also of an entry with PTE_X_MARK, whose translations are killed once the locks are released,
+//     + concurrent pt_flood / nobody_home L0 unshadow (when zero PTE_X_MARK),
 //   - Level-1 (PD) 2 MiB L2 Block zap + concurrent child L0 table unshadow (when zero PTE_X_MARK).
 // Runs under mon_read_lock + ascending mirror_locks + ascending pt_locks, deferring 512-entry rmap_remove
 // and pool_slab return until after pt_locks & mirror_locks are released (still under mon_read_lock).
@@ -5946,152 +6831,65 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
     u32 slot_i = (u32)((wp->gpa & 0xfffULL) >> 3);
     u64 *slot8 = (u64 *)RAM(wp->gpa & ~7ULL);
 
-    // Lock-free fast path for CPL0 OS software-bit-only updates to live present PTEs/PDEs/PDPTEs/PML4Es
-    // across plain 64/32-bit stores and 64/32-bit atomic CAS/SWP/LSE (Windows MMPTE_HARDWARE SoftwareWsIndex
-    // bits [52:62] and AVL bits [9:11]). Leaves every architectural bit (P/RW/US/PWT/PCD/A/D/PS/G/ADDR/NX)
-    // bit-for-bit identical: needs zero mirror_locks, zero pt_locks, zero TLBIs, and never unshadows live PTs.
-    if (c->hybrid && !is_nonpae32() && c->cpl == 0) {
-        const u64 sw_mask = (0x7FFULL << 52) | (0x7ULL << 9);
-        u32 rs = (word >> 16) & 31u, rt = word & 31u;
-        if (kind == 1u) {
-            u64 val = a.rt == 31 ? 0 : c->x[a.rt];
-            if ((val & X_P) && !(val & 0x000FFF0000000000ULL) &&
-                (val & X_ADDR) >= 0x1000ULL && (val & X_ADDR) < c->ram_size) {
-                u64 cur = __atomic_load_n(slot8, __ATOMIC_RELAXED);
-                if ((cur & X_P) && ((cur ^ val) & ~sw_mask) == 0 &&
-                    __atomic_compare_exchange_n(slot8, &cur, val, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                    if (c->pte_same64) {
-                        c->stat_pte_same64_exchanges++;
-                        if (cur == val)
-                            c->stat_pte_same64_equal++;
-                        else
-                            c->stat_pte_same64_changed++;
-                    }
-                    mon_read_unlock();
-                    c->stat_pt_writes++;
-                    c->stat_pt_sw_lockfree++;
-                    arm_finish(&a, 0);
-                    return true;
-                }
+    // Without any lock: a store by the kernel that changes nothing the shadow tables are made of.
+    //  - Only software bits of an entry that stays present (Windows' MMPTE_HARDWARE SoftwareWsIndex, bits 52..62, and bits 9..11), or nothing at all.
+    //  - An empty entry becomes present. No shadow entry stands for an empty one, as the store that emptied it dropped them, and a mapping that wasn't there can't be in a TLB, so there
+    //    is nothing to drop or to invalidate, at any level. pt_write_seq stays as well: all that is remembered by it went through present entries, which this isn't one of.
+    if ((c->hybrid || c0->pt_free_anywhere) && !is_nonpae32() && c->cpl == 0) {
+        u32 rs = (word >> 16) & 31u, rt = word & 31u, shift = (wp->gpa & 4ULL) ? 32u : 0u;
+        u64 rs_v = rs == 31u ? 0 : c->x[rs], rt_v = rt == 31u ? 0 : c->x[rt], half = 0xFFFFFFFFULL << shift;
+        u64 cur = __atomic_load_n(slot8, __ATOMIC_RELAXED), want;
+        bool compares = kind == 2u || kind == 6u;
+        u32 op = (word >> 12) & 3u;
+        switch (kind) {
+            case 1: want = a.rt == 31 ? 0 : c->x[a.rt]; break;
+            case 2: want = rt_v; break;
+            case 3: want = rs_v; break;
+            case 4: want = op == 0u ? cur + rs_v : op == 1u ? cur & ~rs_v : op == 2u ? cur ^ rs_v : cur | rs_v; break;
+            case 5: want = (cur & ~half) | (u64)(u32)(a.rt == 31 ? 0 : c->x[a.rt]) << shift; break;
+            case 6: want = (cur & ~half) | (u64)(u32)rt_v << shift; break;
+            case 7: want = (cur & ~half) | (u64)(u32)rs_v << shift; break;
+            default: {
+                u32 v = (u32)rs_v, o = (u32)(cur >> shift);
+                want = (cur & ~half) | (u64)(op == 0u ? o + v : op == 1u ? o & ~v : op == 2u ? o ^ v : o | v) << shift;
             }
-        } else if (kind == 2u) {
-            u64 expected = rs == 31u ? 0 : c->x[rs];
-            u64 desired = rt == 31u ? 0 : c->x[rt];
-            if (expected == desired ||
-                ((expected & X_P) && (desired & X_P) && ((expected ^ desired) & ~sw_mask) == 0 &&
-                 !(desired & 0x000FFF0000000000ULL) && (desired & X_ADDR) >= 0x1000ULL && (desired & X_ADDR) < c->ram_size)) {
-                u64 exp_copy = expected;
-                __atomic_compare_exchange_n(slot8, &exp_copy, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-                if (rs != 31u)
-                    c->x[rs] = exp_copy;
-                c->elr += 4;
+        }
+        // A compare that fails writes nothing, whatever the entry is.
+        u64 from = kind == 2u ? rs_v : kind == 6u ? (cur & ~half) | (u64)(u32)rs_v << shift : cur;
+        if (kind == 6u && from != cur)
+            from = ~want; // another half than expected: with the locks
+        if (age_kept(from, want)) {
+            want |= X_A;
+            c->stat_pt_age_kept++;
+        }
+        if (pt_store_free(from, want) || (from == want && kind != 1u && kind != 5u && kind != 3u && kind != 7u)) {
+            u64 old = from;
+            bool done = __atomic_compare_exchange_n(slot8, &old, want, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            if (done || kind == 2u) {
+                if (done && !(from & X_P) && (want & X_P) && c0->pt_store_fill && !is_pae32())
+                    fill_stored(fr, slot_i, slot8);
+                else if (done && !(from & X_P) && smp && !me->lock_depth) // the store that emptied it may still be dropping what stood for it: it holds this until that is done
+                    spin_seq_pass(&mirror_locks[mirror_lock_bucket(fr)].word);
                 mon_read_unlock();
+                if (kind == 1u && c->pte_same64) {
+                    c->stat_pte_same64_exchanges++;
+                    if (old == want)
+                        c->stat_pte_same64_equal++;
+                    else
+                        c->stat_pte_same64_changed++;
+                }
                 c->stat_pt_writes++;
                 c->stat_pt_sw_lockfree++;
-                return true;
-            }
-        } else if (kind == 3u) {
-            u64 desired = rs == 31u ? 0 : c->x[rs];
-            if ((desired & X_P) && !(desired & 0x000FFF0000000000ULL) &&
-                (desired & X_ADDR) >= 0x1000ULL && (desired & X_ADDR) < c->ram_size) {
-                u64 cur = __atomic_load_n(slot8, __ATOMIC_RELAXED);
-                if ((cur & X_P) && ((cur ^ desired) & ~sw_mask) == 0 &&
-                    __atomic_compare_exchange_n(slot8, &cur, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                    if (rt != 31u)
-                        c->x[rt] = cur;
-                    c->elr += 4;
-                    mon_read_unlock();
-                    c->stat_pt_writes++;
-                    c->stat_pt_sw_lockfree++;
-                    return true;
-                }
-            }
-        } else if (kind == 4u) {
-            u32 op = (word >> 12) & 3u;
-            u64 v = rs == 31u ? 0 : c->x[rs];
-            u64 cur = __atomic_load_n(slot8, __ATOMIC_RELAXED);
-            u64 want = op == 0u ? cur + v : op == 1u ? cur & ~v : op == 2u ? cur ^ v : cur | v;
-            if (want == cur ||
-                ((cur & X_P) && (want & X_P) && ((cur ^ want) & ~sw_mask) == 0 &&
-                 !(want & 0x000FFF0000000000ULL) && (want & X_ADDR) >= 0x1000ULL && (want & X_ADDR) < c->ram_size)) {
-                if (__atomic_compare_exchange_n(slot8, &cur, want, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                    if (rt != 31u)
-                        c->x[rt] = cur;
-                    c->elr += 4;
-                    mon_read_unlock();
-                    c->stat_pt_writes++;
-                    c->stat_pt_sw_lockfree++;
-                    return true;
-                }
-            }
-        } else {
-            u32 shift = (wp->gpa & 4ULL) ? 32u : 0u;
-            u64 mask32 = 0xFFFFFFFFULL << shift;
-            u64 cur = __atomic_load_n(slot8, __ATOMIC_RELAXED);
-            u32 cur32 = (u32)(cur >> shift);
-            if (kind == 5u) {
-                u32 v32 = (u32)(a.rt == 31 ? 0 : c->x[a.rt]);
-                u64 want = (cur & ~mask32) | ((u64)v32 << shift);
-                if ((cur & X_P) && (want & X_P) && ((cur ^ want) & ~sw_mask) == 0 &&
-                    !(want & 0x000FFF0000000000ULL) && (want & X_ADDR) >= 0x1000ULL && (want & X_ADDR) < c->ram_size &&
-                    __atomic_compare_exchange_n(slot8, &cur, want, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                    mon_read_unlock();
-                    c->stat_pt_writes++;
-                    c->stat_pt_sw_lockfree++;
+                note_pt_kind(0, old, done ? want : old);
+                if (kind == 1u || kind == 5u) {
                     arm_finish(&a, 0);
                     return true;
                 }
-            } else if (kind == 6u) {
-                u32 exp32 = (u32)(rs == 31u ? 0 : c->x[rs]);
-                u32 des32 = (u32)(rt == 31u ? 0 : c->x[rt]);
-                if (cur32 == exp32) {
-                    u64 want = (cur & ~mask32) | ((u64)des32 << shift);
-                    if (exp32 == des32 ||
-                        ((cur & X_P) && (want & X_P) && ((cur ^ want) & ~sw_mask) == 0 &&
-                         !(want & 0x000FFF0000000000ULL) && (want & X_ADDR) >= 0x1000ULL && (want & X_ADDR) < c->ram_size)) {
-                        if (__atomic_compare_exchange_n(slot8, &cur, want, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                            if (rs != 31u)
-                                c->x[rs] = cur32;
-                            c->elr += 4;
-                            mon_read_unlock();
-                            c->stat_pt_writes++;
-                            c->stat_pt_sw_lockfree++;
-                            return true;
-                        }
-                    }
-                }
-            } else if (kind == 7u) {
-                u32 des32 = (u32)(rs == 31u ? 0 : c->x[rs]);
-                u64 want = (cur & ~mask32) | ((u64)des32 << shift);
-                if ((cur & X_P) && (want & X_P) && ((cur ^ want) & ~sw_mask) == 0 &&
-                    !(want & 0x000FFF0000000000ULL) && (want & X_ADDR) >= 0x1000ULL && (want & X_ADDR) < c->ram_size &&
-                    __atomic_compare_exchange_n(slot8, &cur, want, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                    if (rt != 31u)
-                        c->x[rt] = cur32;
-                    c->elr += 4;
-                    mon_read_unlock();
-                    c->stat_pt_writes++;
-                    c->stat_pt_sw_lockfree++;
-                    return true;
-                }
-            } else if (kind == 8u) {
-                u32 op = (word >> 12) & 3u;
-                u32 v32 = (u32)(rs == 31u ? 0 : c->x[rs]);
-                u32 want32 = op == 0u ? cur32 + v32 : op == 1u ? cur32 & ~v32 : op == 2u ? cur32 ^ v32 : cur32 | v32;
-                u64 want = (cur & ~mask32) | ((u64)want32 << shift);
-                if (want == cur ||
-                    ((cur & X_P) && (want & X_P) && ((cur ^ want) & ~sw_mask) == 0 &&
-                     !(want & 0x000FFF0000000000ULL) && (want & X_ADDR) >= 0x1000ULL && (want & X_ADDR) < c->ram_size)) {
-                    if (__atomic_compare_exchange_n(slot8, &cur, want, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                        if (rt != 31u)
-                            c->x[rt] = cur32;
-                        c->elr += 4;
-                        mon_read_unlock();
-                        c->stat_pt_writes++;
-                        c->stat_pt_sw_lockfree++;
-                        return true;
-                    }
-                }
+                u64 seen = kind >= 5u ? (u32)(old >> shift) : old;
+                if (compares ? rs != 31u : rt != 31u)
+                    c->x[compares ? rs : rt] = seen;
+                c->elr += 4;
+                return true;
             }
         }
     }
@@ -6179,7 +6977,8 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
     pt_lock_acquire_bitset(pt_bmask);
 
     // Pre-mutation safety audit holding Level 0 + Level 1 + Level 2 locks.
-    u8 m_flags[MAX_CONC_MIRRORS]; // bit 0: nobody_home, bit 1: has_rw
+    u8 m_flags[MAX_CONC_MIRRORS]; // bit 0: nobody_home, bit 1: has_rw, bit 2: may be unshadowed
+    u32 n_marked = 0;
     u32 m_child_idx[MAX_CONC_MIRRORS];
     if (lvl == 0u) {
         for (u32 k = 0; k < nm; k++) {
@@ -6191,7 +6990,10 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
             m_child_idx[k] = ~0u;
             bool may_flood = (d->writes >= PT_FLOOD_WRITES) ||
                              (nobody_home && !(c->keeper_inactive_guard && views[d->view].keeper));
+            if (may_flood && (c0->mon_fast & 8u) && !pt_flood_ahead(d, nobody_home))
+                may_flood = false;
             if (may_flood) {
+                m_flags[k] |= 4u;
                 if (!d->parent || !is_table_desc(*d->parent) || (*d->parent & PTE_ADDR) != VA_TO_IPA((u64)t)) {
                     pt_locks_release_all();
                     mirror_locks_release_all();
@@ -6218,7 +7020,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                 }
                 if (has_rw)
                     m_flags[k] |= 2u;
-            } else if (t[slot_i] & PTE_X_MARK) {
+            } else if ((t[slot_i] & PTE_X_MARK) && (!(c0->mon_fast & 8u) || ++n_marked + c->inv_count > INV_BATCH_MAX)) {
                 pt_locks_release_all();
                 mirror_locks_release_all();
                 mon_read_unlock();
@@ -6347,6 +7149,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
     u32 clear_pi_pt_frs[8];
     u32 n_clear_pi_pt = 0;
 
+    note_pt_kind(1, old_val, next_val);
     bool same64 = c->pte_same64 && (old_val == next_val);
     bool dirty_cleared = (lvl == 0u || (next_val & X_PS)) && ((old_val & X_D) != 0) && ((next_val & X_D) == 0);
     bool arch_diff = !pte_arch_same(old_val, next_val, lvl) || dirty_cleared;
@@ -6357,6 +7160,9 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                        !(next_val & 0x000FFF0000000000ULL) &&
                        ((next_val & X_ADDR) >= 0x1000ULL) && ((next_val & X_ADDR) < c->ram_size);
     bool live_sw_only = c->hybrid && c->cpl == 0 && (old_val & X_P) && (next_val & X_P) && !arch_diff;
+    // Nothing changed that matters to code from this page: see pt_slot_changed_ex.
+    bool code_same = !((old_val ^ next_val) & (c->hybrid ? (X_P | X_US | X_NX | X_ADDR) : (X_P | X_US | X_NX | X_A | X_ADDR))) &&
+                     (next_val & X_P) && !(next_val & X_NX) && !((old_val & X_A) && !(next_val & X_A));
     if (run_zap && lvl == 1u && live_sw_only)
         c->stat_pt_high_class[0][0]++;
     if (run_zap && !demand_fill && !live_sw_only && (arch_diff || lvl == 0u)) {
@@ -6365,7 +7171,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
             for (u32 k = 0; k < nm; k++) {
                 ShadowDesc *d = &desc[m_idx[k]];
                 bool nobody_home = (m_flags[k] & 1u) != 0;
-                if (pt_flood_decision(d, nobody_home)) {
+                if (pt_flood_decision(d, nobody_home) && (m_flags[k] & 4u)) {
                     *d->parent = 0;
                     mirror_unlink_locked(fr, m_idx[k]);
                     unlinked_any = true;
@@ -6388,7 +7194,8 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                     if ((sv & 1) && (sv & PTE_CONT)) {
                         break_cont_group(pte, d, true);
                     } else {
-                        *pte = 0;
+                        bool mark = (sv & PTE_X_MARK) != 0;
+                        *pte = mark && code_same ? PTE_X_MARK : 0;
                         if (sv & 1) {
                             if ((sv & AP_RO) == AP_RW && (sv & PTE_ADDR) < c->ram_size)
                                 rmap_remove(sv & PTE_ADDR, pte);
@@ -6397,6 +7204,13 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                             else
                                 tlbi_va(view_asid(d->view), pte_va(pte, d));
                         }
+                        if (mark && !code_same) { // as in zap_entry
+                            d->xmark_count--;
+                            mark_gone(pte);
+                            inv_batch_queue(d->view, pte_va(pte, d), KILL_PT_LEAF, false, views[d->view].keeper || !c->share_user);
+                        }
+                        if (mark)
+                            c->stat_mon_less[3]++;
                     }
                 } else if (same64) {
                     u64 *pte = &pool_page(m_idx[k])[slot_i];
@@ -6472,8 +7286,10 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                 __asm__ volatile("tlbi aside1is, %0" : : "r"((u64)view_asid(vi) << 48) : "memory");
             }
         }
-        if (did_tlbi)
+        if (did_tlbi) {
             __asm__ volatile("dsb ish\n isb" : : : "memory");
+            c->stat_pt_tlbi++;
+        }
         for (u32 ci = 0; ci < n_clear_pi_pt; ci++) {
             u32 cfr = clear_pi_pt_frs[ci];
             if (!mirror_head[cfr]) {
@@ -6486,6 +7302,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
             desc[m_idx[k]].writes++;
     }
 
+    inv_batch_flush(); // the code of marked entries that changed, while nobody else can change them: see mon_unlock
     pt_locks_release_all();
     mirror_locks_release_all();
 
@@ -6512,6 +7329,8 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
 
 static void handle_data_abort(bool lower) {
     (void)lower;
+    if (__builtin_expect(me->watch_on, 0) && !watch_abort())
+        return;
     u64 far = c->far, esr = c->esr;
     u32 dfsc = esr & 0x3f;
     bool write = esr & (1 << 6);
@@ -6545,7 +7364,7 @@ static void handle_data_abort(bool lower) {
                 }
             }
         }
-        stop(STOP_UNSUPPORTED, rip_here(c->elr), 3, far, esr); // an alignment fault: split locked access
+        stop(STOP_UNSUPPORTED, x86_here(), 3, far, esr); // an alignment fault: split locked access
     }
     // The return-stack guard: drop all the entries and retry the one ARM store.
     u64 rs_base = PRIV_VA + engine_off_rstacks(cpu_index());
@@ -6557,16 +7376,17 @@ static void handle_data_abort(bool lower) {
         // Leaving this block for a single-step re-translation drops any block-scoped
         // deferred flags or MMX spill held in d28 unless materialized first.
         rflags_sync_deferred();
-        u64 rip = rip_here(c->elr);
+        u64 rip = x86_here();
         c->elr = translate_here(rip, 0, 0, true);
         return;
     }
     if (is_legacy32())
         far = (u32)far;
     if (!canonical(far)) {
+        u64 rip = x86_here();
         if (!c->model_kernel)
-            shim_fault(13, 0, rip_here(c->elr), far);
-        raise_gp(0, rip_here(c->elr));
+            shim_fault(13, 0, rip, far);
+        raise_gp(0, rip);
         return;
     }
     u32 access = (write ? 2 : 0) | (c->cpl == 3 ? 4 : 0);
@@ -6579,7 +7399,10 @@ static void handle_data_abort(bool lower) {
             c->elr = c->x[R_LR];
             return;
         }
-        raise_pf(far, w.fault_err, rip_here(c->elr));
+        u64 rip = x86_here();
+        if ((c0->resume_on & 2u) && !me->one)
+            resume_note(rip);
+        raise_pf(far, w.fault_err, rip);
         return;
     }
     if (!is_ram(w.gpa) && !is_direct(w.gpa)) { // device hole: emulate the ARM access itself, so all x86 forms of a move or RMW work
@@ -6589,9 +7412,9 @@ static void handle_data_abort(bool lower) {
         }
         ArmAccess a;
         if (!arm_decode(*(u32 *)c->elr, &a))
-            stop(STOP_UNSUPPORTED, rip_here(c->elr), 4, far, esr); // pair, atomic or SIMD access to a device
+            stop(STOP_UNSUPPORTED, x86_here(), 4, far, esr); // pair, atomic or SIMD access to a device
         if (arm_splits(arm_address(*(u32 *)c->elr, &a), &a))
-            stop(STOP_UNSUPPORTED, rip_here(c->elr), 15, far, esr); // part of it is on another page
+            stop(STOP_UNSUPPORTED, x86_here(), 15, far, esr); // part of it is on another page
         u64 val = a.rt == 31 ? 0 : c->x[a.rt];
         u64 r = 0;
         u64 reg = (w.gpa & ~0xfffULL) == c->hybrid_apic_page && a.bytes == 4 ? w.gpa & 0xfff : 0;
@@ -6737,7 +7560,7 @@ static void handle_data_abort(bool lower) {
         if (smp)
             __atomic_store_n(&me->smc_held, gpa + 1, __ATOMIC_RELEASE);
         mon_unlock();
-        c->elr = translate_here(rip_here(c->elr), 0, 0, true);
+        c->elr = translate_here(x86_here(), 0, 0, true);
         return;
     }
     if (write && (pi & PI_PT) && !mirror_head[gpa >> 12]) { // no shadow mirrors it any more: an old table now holding data, which need not trap
@@ -6773,6 +7596,7 @@ static void handle_data_abort(bool lower) {
             if (n == 8 && !(w.gpa & 7) && is_ram(w.gpa)) {
                 // Atomic exchange sees any intervening lock-free walker A/D CAS and reveals non-present -> present demand paging.
                 u64 old = __atomic_exchange_n((u64 *)RAM(w.gpa), val, __ATOMIC_ACQ_REL);
+                note_pt_kind(2, old, val);
                 if (c->pte_same64) {
                     c->stat_pte_same64_exchanges++;
                     if (old == val)
@@ -6813,6 +7637,7 @@ static void handle_data_abort(bool lower) {
                         if (__atomic_compare_exchange_n(slot8, &old64, next64, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
                             break;
                     }
+                    note_pt_kind(2, old64, next64);
                     if (observe_plain)
                         mmu_observe_store(0, (u32)(old64 >> shift), (u32)val);
                     if (!me->retain_n && c->hybrid && c->cpl == 0 && !(old64 & X_P) && (next64 & X_P) &&
@@ -6896,6 +7721,8 @@ static void handle_data_abort(bool lower) {
                 old = is_cas ? expected : __atomic_exchange_n((u32 *)RAM(w.gpa), (u32)rs_v, __ATOMIC_SEQ_CST);
                 next = is_cas ? (changed ? (u32)rt_v : old) : (u32)rs_v;
             }
+            if (has64)
+                note_pt_kind(2, old64, next64);
             if (next != old) {
                 bool demand_fill = !me->retain_n && has64 && c->hybrid && c->cpl == 0 && !(old64 & X_P) &&
                     (next64 & X_P) && !(next64 & 0x000FFF0000000000ULL) && (next64 & X_ADDR) >= 0x1000ULL && (next64 & X_ADDR) < c->ram_size;
@@ -6960,6 +7787,8 @@ static void handle_data_abort(bool lower) {
                 next = (u32)(op == 0 ? old + v : op == 1 ? old & ~v : op == 2 ? old ^ v : old | v);
             }
             mmu_observe_store(wide ? 3 : 2, old, next);
+            if (has64)
+                note_pt_kind(2, old64, next64);
             if (next != old) {
                 bool demand_fill = !me->retain_n && has64 && c->hybrid && c->cpl == 0 && !(old64 & X_P) &&
                     (next64 & X_P) && !(next64 & 0x000FFF0000000000ULL) && (next64 & X_ADDR) >= 0x1000ULL && (next64 & X_ADDR) < c->ram_size;
@@ -6981,15 +7810,15 @@ static void handle_data_abort(bool lower) {
         if (pt_step_slot) { // split across two tracked frames, and one step opens one: close it, or the first stays writable and its later writes go unseen
             shadow_write_finish();
             step_off();
-            stop(STOP_UNSUPPORTED, rip_here(c->elr), 5, far, esr);
+            stop(STOP_UNSUPPORTED, x86_here(), 5, far, esr);
         }
         if ((*(u32 *)c->elr & 0x3F200C00u) == 0x38000800u) // sttr is fxsave's probe, before it writes its image from EL0: on a tracked frame that is TCG's, as when the monitor wrote it
-            stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr), c->hybrid ? FB_FX : 12, far, 0);
+            stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, x86_here(), c->hybrid ? FB_FX : 12, far, 0);
         // Emulate wide GPR STP (8/16B), SIMD STR (1..16B), and SIMD STP (8/16/32B) onto tracked PI_PT frames.
         if (try_emulate_pt_wide_store(far))
             return;
         if (smp)
-            stop(STOP_UNSUPPORTED, rip_here(c->elr), 5, far, esr); // shortcut: one step opens the page to every vCPU in this view; the monitor should emulate these atomics before a guest can reach it
+            stop(STOP_UNSUPPORTED, x86_here(), 5, far, esr); // shortcut: one step opens the page to every vCPU in this view; the monitor should emulate these atomics before a guest can reach it
         c->stat_pt_step++;
         pool_reclaim();
         Walk w2 = w;
@@ -7028,6 +7857,7 @@ static void handle_data_abort(bool lower) {
                 walk_sample = mmu_walk_begin(true);
                 w = x86_walk(c->cr3, far, access, true);
                 mmu_walk_end(true, walk_sample);
+                unlink_outdated(v, far);
                 if (!w.ok || (!is_ram(w.gpa) && !is_direct(w.gpa))) {
                     mon_unlock();
                     return;
@@ -7109,6 +7939,7 @@ static void handle_data_abort(bool lower) {
             walk_sample = mmu_walk_begin(true);
             w = x86_walk(c->cr3, far, access, true);
             mmu_walk_end(true, walk_sample);
+            unlink_outdated(v, far);
             if (!w.ok || (!is_ram(w.gpa) && !is_direct(w.gpa))) {
                 mon_unlock();
                 return;
@@ -7339,6 +8170,12 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
         shim_fault(vector, err, ret_rip, c->far);
         return;
     }
+    smc_let_go();
+    if (__builtin_expect(me->one, 0))
+        one_give_up();
+    if (ret_rip == me->passed_rip && vector < 32 && vector != 1 && !sw_int)
+        c->rflags_sys |= RF_RF;
+    me->passed_rip = me->ss_next = ~0ULL;
     c->irq_shadow_rip = ~0ULL;
     me->shadow_stepping = false;
     event_delivered = true;
@@ -7347,7 +8184,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
     c->vector_last_err[vector & 255] = err;
     c->vector_last_cr3[vector & 255] = c->cr3;
     note_event('E', ret_rip, err, vector);
-    if (c->hybrid && c->cpl == 3 && vector < 32 && vector != 7) {
+    if (c->hybrid && c->cpl == 3 && vector < 32 && vector != 7 && vector != 1 && vector != 3) { // (a debugger's come in great numbers)
         if (vector == 14) {
             EngineEvent *e = &c->user_pf[c->user_pf_next++ % 32];
             e->rip = ret_rip;
@@ -7719,52 +8556,148 @@ static void fp_trap_sync(void);
 static void mxcsr_apply(u32 v);
 
 // The host may have run instructions: anything the monitor derives from x86 state is stale.
-static u64 next_boundary_pc(u64 pc) {
-    if (in_x87_stub(pc))
-        return c->x[R_LR];
-    if (in_rep_stub(pc))
-        return 0;
-    BlockEntry *b = find_block(pc);
-    if (!b || !b->map_count)
-        return 0;
-    PcMap *m = (PcMap *)PRIV(OFF_PCMAP) + b->map_off;
-    u32 word = (u32)((pc - (PRIV_VA + OFF_CC)) >> 2) - b->arm_off;
-    u32 next_idx;
-    if (word < m[0].arm_word) {
-        // Block entry SMP nop (word == 0, m[0].arm_word == 1): stop at the first x86 instruction, not the second.
-        next_idx = 0;
+// ---- To the next x86 boundary ----
+static inline bool in_code_cache(u64 pc) {
+    return (pc >= PRIV_VA + OFF_CC && pc < PRIV_VA + OFF_CC + CC0_SIZE) || (pc >= PRIV_VA + OFF_CC2 && pc < PRIV_VA + OFF_CC2 + CC_SIZE);
+}
+static inline u64 branch_offset(u32 w, u32 from, u32 bits) { return (u64)((i64)((int32_t)(w << (32 - from - bits)) >> (32 - bits)) * 4); }
+static inline bool is_reg_branch(u32 w) { return (w & 0xFF9FFC1Fu) == 0xD61F0000u && (w >> 21 & 3) != 3; } // br, blr, ret
+#define ARM_RET 0xD65F03C0u
+
+// Carries out the branch at *pc, or steps over a nop. False if another instruction is there. The nop in a block's first word (until the block dies)
+// stands before its first x86 instruction: nothing has run yet and nothing is missing, as at the instruction itself.
+static bool past_branch(u64 *pc) {
+    if (!in_code_cache(*pc))
+        return false;
+    u32 w = *(const u32 *)*pc;
+    if (w == ARM_NOP) {
+        *pc += 4;
+    } else if ((w & 0x7C000000u) == 0x14000000u) { // b, bl
+        u64 at = *pc;
+        if (w >> 31)
+            c->x[R_LR] = at + 4;
+        *pc = at + branch_offset(w, 0, 26);
+    } else if (is_reg_branch(w)) {
+        u64 to = c->x[w >> 5 & 31];
+        if (w >> 21 & 1)
+            c->x[R_LR] = *pc + 4;
+        *pc = to;
     } else {
-        u32 best = 0;
-        for (u32 i = 0; i < b->map_count; i++) {
-            if (m[i].arm_word <= word)
-                best = i;
-            else
-                break;
-        }
-        if (m[best].arm_word == word || best + 1 >= b->map_count)
-            return 0;
-        next_idx = best + 1;
+        return false;
     }
-    u64 target = (PRIV_VA + OFF_CC) + ((u64)b->arm_off + m[next_idx].arm_word) * 4;
-    if (target <= pc || target - pc > 256)
-        return 0;
-    for (u64 a = pc; a < target; a += 4) {
-        u32 w = *(u32 *)a;
-        if ((w & 0xFFE0001Fu) == 0xD4000001u || (w & 0xFE000000u) == 0xD6000000u || (w & 0xFC000000u) == 0x94000000u)
-            return 0;
-        u64 dst = 0;
-        if ((w & 0xFC000000u) == 0x14000000u)
-            dst = (u64)((i64)a + ((i64)((int32_t)(w << 6) >> 6)) * 4);
-        else if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u)
-            dst = (u64)((i64)a + ((i64)((int32_t)(w << 8) >> 13)) * 4);
-        else if ((w & 0x7E000000u) == 0x36000000u)
-            dst = (u64)((i64)a + ((i64)((int32_t)(w << 13) >> 18)) * 4);
+    return true;
+}
+
+// The x86 boundaries in a stretch of code, for a scan that goes forward from pc: a block's rows, or the loop heads of the string stubs.
+typedef struct {
+    const PcMap *row, *end;
+    u64 base; // of the row's words
+    bool heads;
+} Boundaries;
+static Boundaries boundaries_from(const BlockEntry *b, u64 stubs, u64 pc) {
+    if (!b)
+        return (Boundaries){0, 0, stubs, in_rep_stub(pc)};
+    const PcMap *lo = (const PcMap *)PRIV(OFF_PCMAP) + b->map_off, *end = lo + b->map_count, *hi = end;
+    u64 base = PRIV_VA + OFF_CC + (u64)b->arm_off * 4;
+    while (lo < hi) {
+        const PcMap *mid = lo + (hi - lo) / 2;
+        if (base + mid->arm_word * 4ULL < pc)
+            lo = mid + 1;
         else
-            continue;
-        if (dst <= a || dst > target)
-            return 0;
+            hi = mid;
     }
-    return target;
+    return (Boundaries){lo, end, base, false};
+}
+static inline bool boundary_at(Boundaries *in, u64 pc) {
+    if (in->heads)
+        return pc == in->base + STUB_OFF_REP_MOVS_HEAD || pc == in->base + STUB_OFF_REP_STOS_HEAD ||
+               pc == in->base + STUB_OFF_REP_PAGE_MOVS_HEAD || pc == in->base + STUB_OFF_REP_PAGE_STOS_HEAD;
+    while (in->row < in->end && (in->base + in->row->arm_word * 4ULL < pc || (in->base + in->row->arm_word * 4ULL == pc && (in->row->rip_off & PCMAP_RSP))))
+        in->row++;
+    return in->row < in->end && in->base + in->row->arm_word * 4ULL == pc;
+}
+
+static bool add_stop(u64 *stop, u32 *n, u32 max, u64 at, u64 pc) {
+    for (u32 i = 0; i < *n; i++)
+        if (stop[i] == at)
+            return true;
+    if (*n == max || at == pc)
+        return false;
+    stop[(*n)++] = at;
+    return true;
+}
+
+// An event waits, and pc is in the middle of an x86 instruction. Finds every place at which that instruction can end, so that breakpoints stop there
+// and not a trap after each ARM instruction on the way. Follows the code from pc along both sides of its branches. A boundary ends a path, and so
+// does a branch that only past_branch can follow: a call, one through a register, one out of the block. An svc needs no breakpoint, it traps.
+// Returns the number of places, or -1: more than max, or the code comes back to pc, where a breakpoint would stop it before it has moved.
+static int next_stops(u64 pc, u64 *stop, u32 max) {
+    enum { PATHS = 12, WORDS = 200 };
+    u64 todo[PATHS], from[PATHS], to[PATHS], start = pc;
+    u32 todos = 1, paths = 0, n = 0, left = WORDS;
+    bool begin = true;
+    if (in_x87_stub(pc) || in_lookup_stub(pc)) { // long, or a search that can take thousands of rounds; all return to x30 (or come here by svc)
+        start = c->x[R_LR];
+        begin = false;
+    }
+    const BlockEntry *b = find_block(start);
+    u64 low = b ? PRIV_VA + OFF_CC + (u64)b->arm_off * 4 : stubs_of(start), high = low + (b ? b->arm_words * 4ULL : STUBS_RESERVED_BYTES);
+    if (start < low || start >= high)
+        return -1;
+    todo[0] = start;
+    while (todos) {
+        u64 a = todo[--todos], first = a;
+        Boundaries in = boundaries_from(b, low, a);
+        for (;; a += 4) {
+            if (!begin && boundary_at(&in, a)) {
+                if (!add_stop(stop, &n, max, a, pc))
+                    return -1;
+                break;
+            }
+            begin = false;
+            bool been = false;
+            for (u32 i = 0; i < paths && !been; i++)
+                been = a >= from[i] && a < to[i];
+            if (been)
+                break;
+            if (a >= high || !left--)
+                return -1;
+            u32 w = *(const u32 *)a;
+            if ((w & 0xFFE0001Fu) == 0xD4000001u) // svc
+                break;
+            if (is_reg_branch(w) || (w & 0xFC000000u) == 0x94000000u) {
+                if (!add_stop(stop, &n, max, !b && w == ARM_RET ? c->x[R_LR] : a, pc)) // stubs leave x30 alone until they return
+                    return -1;
+                break;
+            }
+            u64 target;
+            bool always = (w & 0xFC000000u) == 0x14000000u;
+            if (always)
+                target = a + branch_offset(w, 0, 26);
+            else if ((w & 0xFF000000u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) // b.cond, cbz, cbnz
+                target = a + branch_offset(w, 5, 19);
+            else if ((w & 0x7E000000u) == 0x36000000u) // tbz, tbnz
+                target = a + branch_offset(w, 5, 14);
+            else
+                continue;
+            if (target >= low && target < high) {
+                if (todos == PATHS)
+                    return -1;
+                todo[todos++] = target;
+            } else if (!add_stop(stop, &n, max, always ? a : target, pc)) {
+                return -1;
+            }
+            if (always) {
+                a += 4;
+                break;
+            }
+        }
+        if (paths == PATHS)
+            return -1;
+        from[paths] = first;
+        to[paths++] = a;
+    }
+    return (int)n;
 }
 
 static void host_resync(void) {
@@ -7786,6 +8719,7 @@ static void host_resync(void) {
     if (c->irq_shadow_rip != resume_rip)
         c->irq_shadow_rip = ~0ULL;
     me->shadow_stepping = false;
+    debug_reset();
     deliver_depth = 0;
     if (c->tr_flushed) { // the code cache was reset while this vCPU was out: its return stacks hold old addresses
         c->tr_flushed = 0;
@@ -7795,7 +8729,12 @@ static void host_resync(void) {
     hv_drain_host_sync();
     hv_stimer_adopt_from_host();
     hv_stimer_check();
-    c->elr = translate_here(resume_rip, 0, 0, false);
+    if (!debug_arm_or_qemu())
+        stop(STOP_FALLBACK, resume_rip, FB_DR, 7, c->dr[7]);
+    if (__builtin_expect((c->rflags_sys & (RF_TF | RF_RF)) && me->debug_on, 0))
+        go_on_at(resume_rip);
+    else
+        c->elr = translate_here(resume_rip, 0, 0, false);
 }
 
 static void sync_host_irq(bool can_acknowledge) {
@@ -7821,8 +8760,8 @@ void mon_after_stop(void) {
     mon_x87_prepare_enter();
 }
 
-// Called on every way out of the monitor. If an interrupt is due and the pc is at an x86 boundary, take it. Otherwise step ARM
-// instructions until it is: one trap per ARM word, only while an interrupt waits. Costs nothing when none does.
+// Called on every way out of the monitor. If an interrupt is due and the pc is at an x86 boundary, take it. Otherwise stop at the next one:
+// one trap with breakpoints there, or one per ARM instruction where next_stops finds no way to set them. Costs nothing when none is due.
 static void exit_check(bool after_sync_progress, bool refresh_host_irq) {
     stack_check();
 again:
@@ -7830,8 +8769,9 @@ again:
         me->rs_epoch = __atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED);
         reset_my_return_stacks();
     } else {
-        u32 vgen = __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE);
+        u32 vgen = __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE) + me->rs_resets;
         if (vgen != me->rs_gen_seen[c->view]) {
+            keys_stay(0);
             c->x[R_RS] = c->rs_top;
             me->rs_saved[c->view] = c->rs_top;
             me->rs_gen_seen[c->view] = vgen;
@@ -7842,6 +8782,12 @@ again:
         if (refresh_host_irq && !(c->hybrid && __atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)))
             sync_host_irq(false);
         step_on();
+        return;
+    }
+    if (__builtin_expect(me->one, 0)) { // no interrupt until this instruction is done
+        if (refresh_host_irq && !(c->hybrid && __atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)))
+            sync_host_irq(false);
+        c->spsr |= SPSR_I;
         return;
     }
     if (c->direct_flush) {
@@ -7861,7 +8807,7 @@ again:
     if (if_open && c->apic_enabled) {
         if (c->apic_deadline_cnt)
             apic_timer_check();
-        if (c->hv_stimer_deadline_cnt)
+        if (c->hv_stimer_deadline_cnt && hv_stimer_due())
             hv_stimer_check();
         if (__atomic_load_n(&c->apic_irr_pending, __ATOMIC_ACQUIRE) || apic_host_any_relaxed()) {
             apic_merge_host();
@@ -7870,12 +8816,19 @@ again:
     }
     bool waiting = if_open && (apic_vector || c->irq_pending || (c->hybrid && c->irq_line));
     if (!stop_now && !waiting && !me->shadow_stepping && !(if_open && refresh_host_irq)) {
-        if (refresh_host_irq)
+        if (refresh_host_irq) {
             sync_host_irq(false);
+            refresh_host_irq = false;
+            // That lowers the host's line, and it may have been up again for a stop that came after the look above. Nothing else would tell of it.
+            if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+                goto again;
+        }
         return; // none waiting, or masked: sti, popf and iret come back through here
     }
     bool exact, found;
     u64 rip = rip_of_pc(c->elr, &exact, &found);
+    for (u32 i = 0; !exact && i < 8 && past_branch(&c->elr); i++)
+        rip = rip_of_pc(c->elr, &exact, &found);
     if (me->shadow_stepping) {
         if (me->shadow_step_rip != c->irq_shadow_rip) {
             me->shadow_stepping = false; // the protected instruction established a new shadow
@@ -7898,14 +8851,22 @@ again:
     waiting = if_open && (apic_vector || c->irq_pending || (c->hybrid && c->irq_line));
     if (!stop_now && !waiting)
         return;
+    bool passed = false; // behind the question for a breakpoint that has had its event
+    if (__builtin_expect(rip == me->passed_rip, 0) && found && exact) {
+        const BlockEntry *b = me->at_block;
+        passed = !b || c->elr > PRIV_VA + OFF_CC + (b->arm_off + ((const PcMap *)PRIV(OFF_PCMAP))[b->map_off].arm_word) * 4ULL;
+    }
     if (found && exact) {
         if (stop_now && rip != c->irq_shadow_rip) { // the host wants the vCPU at an x86 boundary, with all state in place. Not inside sti's shadow, which resuming would lose: the next boundary will do
+            smc_let_go();
             c->stop_requested = 0;
             x87_flush_d();
             rflags_sync_deferred();
             c->hlt_boundary_next_rip = 0;
             if (c->hybrid)
                 hv_stimer_stage_handoff();
+            if (passed && c->hybrid)
+                c->rflags_sys |= RF_RF;
             c->req_a[0] = rip;
             c->req_r[0] = rip;
             hostcall(HC_BOUNDARY);
@@ -7921,6 +8882,10 @@ again:
         if (rip != c->irq_shadow_rip) {
             if (!waiting || (!apic_vector && !c->irq_pending))
                 return;
+            if (passed)
+                c->rflags_sys |= RF_RF;
+            if (c0->resume_on & 1u)
+                resume_note(rip);
             irq_deliver_now(rip, apic_vector);
             after_sync_progress = false;
             goto again;
@@ -7929,19 +8894,15 @@ again:
         me->shadow_step_rip = rip;
     }
     c->stat_steps++;
-    if (me->hw_bp_ok && !pt_step_slot && !me->shadow_stepping) {
-        u64 bp = next_boundary_pc(c->elr);
-        if (bp) {
-            WSR(dbgbvr0_el1, bp);
-            WSR(dbgbcr0_el1, (0xFu << 5) | (2u << 1) | 1u);
-            WSR(mdscr_el1, (1u << 15));
-            me->hw_bp_active = true;
-            c->spsr = (c->spsr & ~(SPSR_SS | (1ULL << 9))) | SPSR_I;
-            return;
-        }
-    }
-    step_on();
+    u64 at[MAX_BPS];
+    int n = me->bps ? next_stops(c->elr, at, me->bps) : -1;
+    if (n >= 0)
+        bp_on(at, (u32)n);
+    else
+        step_on();
 }
+
+#include "debug.c"
 
 // ---- SVC dispatch ----
 static inline u64 *lit(u64 elr) { return (u64 *)elr; }
@@ -7969,6 +8930,8 @@ static void do_syscall(void) {
         x86_ud();
         return;
     }
+    if (__builtin_expect(me->one, 0)) // the trap flag is in r11 now, and has its event after the SYSRET
+        one_give_up();
     c->stat_syscall++;
     note_event('S', next, c->x[0], 0);
     note_process_syscall(next);
@@ -8001,6 +8964,8 @@ static void do_syscall(void) {
         event_delivered |= prev_ev;
     }
     c->elr = arm;
+    if (__builtin_expect(c->rflags_sys & RF_TF, 0) && me->debug_on) // SFMASK lets it through
+        step_over_ring(lstar);
 }
 
 // The 32-bit fast path XNU's libsystem and 32-bit OS kernels take. The hidden parts of CS and SS come from the instruction, not a table: hvdbt.c forces CS's size bits to match.
@@ -8011,6 +8976,8 @@ static void do_sysenter(void) {
         return;
     }
     bool leg32 = is_legacy32();
+    if (__builtin_expect(me->one, 0))
+        one_give_up();
     note_event('S', 0, c->x[0], 1);
     c->rflags_sys &= ~(RF_IF | RF_RF | RF_VM);
     c->seg_sel[1] = cs;
@@ -8038,6 +9005,8 @@ static void do_sysenter(void) {
         event_delivered |= prev_ev;
     }
     c->elr = arm;
+    if (__builtin_expect(c->rflags_sys & RF_TF, 0) && me->debug_on)
+        step_over_ring(eip);
 }
 
 static u64 translate_cached(u64 rip) {
@@ -8121,6 +9090,10 @@ static void do_sysret(void) {
     c->seg_sel[1] = (u16)((op64 ? base + 16 : base) | 3);
     c->seg_sel[2] = (u16)((base + 8) | 3);
     set_mode_ring_fast(3, !op64);
+    if (__builtin_expect(fl & RF_TF, 0) && me->debug_on) {
+        step_over_ring(rip);
+        return;
+    }
     c->elr = translate_cached(rip);
 }
 
@@ -8243,6 +9216,8 @@ static void do_iret(void) {
         // Leave supervisor IRETD's privilege-changing forms to TCG rather
         // than interpreting their stack as the ring3-only frame below.
         if(c->cpl!=3)stop(STOP_UNSUPPORTED,here,7,4,0);
+        if (__builtin_expect(me->watch_on, 0) && !watch_free(c->x[4], 12))
+            return;
         u32 f[3];
         if (!guest_read(c->x[4], f, 12, 4)) {
             Walk w = x86_walk(c->cr3, c->x[4], 4, false);
@@ -8264,16 +9239,21 @@ static void do_iret(void) {
         if (((cur >> 12) & 3) == 3)
             mask |= RF_IF;
         u64 fl = (cur & ~mask) | (f[2] & mask) | RFLAGS_FIXED;
-        if (fl & RF_TF)
+        if ((fl & RF_TF) && !me->debug_on)
             stop(STOP_UNSUPPORTED, here, 9, fl, 0);
         rflags_set(fl);
         c->x[4] = (u32)(c->x[4] + 12);
         c->seg_sel[1] = (u16)cs;
-        c->elr = translate_cached(f[0]);
+        if (__builtin_expect(me->one, 0))
+            stepped(f[0], false);
+        else
+            go_on_at(f[0]);
         return;
     }
     if (c->x[R_S0] != 8)
         stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 7, c->x[R_S0], 0); // 16 or 32-bit iret
+    if (__builtin_expect(me->watch_on, 0) && !watch_free(c->x[4], 40))
+        return;
     c->stat_iret++;
     u64 f[5];
     if (!guest_read(c->x[4], f, 40, c->cpl == 3 ? 4 : 0)) {
@@ -8314,14 +9294,25 @@ static void do_iret(void) {
     else if (c->cpl <= iopl)
         mask |= RF_IF;
     u64 fl = (cur & ~mask) | (rfl & mask) | RFLAGS_FIXED;
-    if (fl & RF_TF)
+    if ((fl & RF_TF) && (new_cpl != 3 || !me->debug_on))
         stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 9, fl, 0); // single-step trap flag
     rflags_set(fl);
     c->x[4] = rsp;
     c->seg_sel[1] = (u16)cs;
     c->seg_sel[2] = (u16)ss;
     set_mode_ring_fast(new_cpl, to_compat);
-    c->elr = translate_cached(rip);
+    if (__builtin_expect(me->one, 0)) { // in ring 3
+        stepped(rip, false);
+        return;
+    }
+    u64 back = me->resumes_live && !(fl & RF_TF) ? resume_back(rip, fl) : 0;
+    if (back) {
+        if (me->debug_on)
+            c->rflags_sys &= ~RF_RF;
+        c->elr = back;
+    } else {
+        go_on_at(rip);
+    }
 }
 
 // The page of [va, va + n) that refused the access, as the fault it is.
@@ -8485,6 +9476,8 @@ static void do_far(void) {
     u32 privilege = c->cpl;
     if (opsz == 2 || (privilege != 3 && !(privilege == 0 && kind == 2)))
         stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 18, sel, opsz);
+    if (__builtin_expect(me->watch_on, 0) && kind < 2 && !watch_free(kind ? sp - opsz * 2 : sp, opsz * 2))
+        return;
     if (kind == 0) { // retf: selector and offset from the stack, which moves last
         if (!guest_read(sp, mem, opsz * 2, access)) {
             raise_range_fault(sp, opsz * 2, access, rip_here(c->elr - 4));
@@ -8559,7 +9552,10 @@ static void do_far(void) {
     c->x[4] = c->compat ? (u32)sp : sp;
     c->seg_sel[1] = (u16)((sel & ~3u) | privilege);
     set_mode(privilege, to_compat);
-    c->elr = translate_cached(off);
+    if (__builtin_expect(me->one, 0))
+        stepped(off, false);
+    else
+        c->elr = translate_cached(off);
 }
 
 // 32-bit XNU (Mac OS X 10.4-10.6) copies across its 4GB/4GB user/kernel split
@@ -8900,7 +9896,7 @@ static bool try_compat_copy_window(u32 init_sr, u16 init_sel, u64 init_d, u32 ol
 // mov to a segment register, or pop. Validates descriptors in both compatibility and 64-bit kernel mode
 // per Intel SDM / QEMU seg_helper.c; fs and gs update their hidden base from the GDT/LDT (0 on null).
 static void do_mov_seg(void) {
-    u32 sr = (u32)c->x[R_S0] & 7, pop = (u32)(c->x[R_S0] >> 8) & 15, sel = (u32)c->x[R_S1] & 0xffff;
+    u32 sr = (u32)c->x[R_S0] & 7, pop = (u32)(c->x[R_S0] >> 8) & 15, length = (u32)(c->x[R_S0] >> 16) & 15, sel = (u32)c->x[R_S1] & 0xffff;
     u64 d = 0;
     bool null = !(sel & ~3u);
     if (sr == 1) {
@@ -8979,6 +9975,8 @@ static void do_mov_seg(void) {
         c->x[4] = c->compat ? (u32)(c->x[4] + pop) : c->x[4] + pop;
     if (sr == SEG_SS && c->compat)
         c->irq_shadow_rip = next_rip_lit(); // interrupts wait for the instruction after a load of ss
+    if (sr == SEG_SS && (me->one | me->exec_on)) // and so do a debugger's events
+        me->ss_next = rip_here(c->elr - 4) + length;
 }
 
 static void do_popf(void) {
@@ -8994,8 +9992,14 @@ static void do_popf(void) {
     if (sz == 2)
         mask &= 0xffff;
     u64 fl = (cur & ~mask) | (v & mask) | RFLAGS_FIXED;
-    if (fl & RF_TF)
-        stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 9, fl, 0);
+    if (__builtin_expect(fl & RF_TF, 0)) {
+        if (c->cpl != 3 || !me->debug_on)
+            stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 9, fl, 0);
+        if (!me->one) { // the block it is in goes on, so it starts again by itself
+            run_one(rip_here(c->elr - 4), ONE_QUIET);
+            return;
+        }
+    }
     rflags_set(fl);
     c->x[4] = next_rsp;
 }
@@ -9003,28 +10007,6 @@ static void do_popf(void) {
 // Unsupported CR4 bits stop rather than half work. VME (bit 0) only affects VM86 mode (which is refused to TCG). MCE, PCE, FSGSBASE and OSXSAVE ask nothing of this monitor: it raises no machine checks, and rdpmc,
 // {rd,wr}{fs,gs}base and the xsave family stop anyway, where CR4 is checked by whoever runs them. UMIP (bit 11) is enforced natively in EL1/EL0.
 #define CR4_OK ((1ULL << 0) | (1ULL << 5) | (1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 11) | (1ULL << 16) | (1ULL << 17) | (1ULL << 20) | (1ULL << 3) | (1ULL << 4) | (1ULL << 2) | (1ULL << 6) | (1ULL << 8) | (1ULL << 18))
-
-#define DR6_BD      (1ULL << 13)
-#define DR6_FIXED_1 0xffff0ff0ULL
-#define DR7_GD      (1ULL << 13)
-#define DR7_FIXED_1 0x00000400ULL
-
-static bool dr_state_needs_tcg(const u64 dr[8]) {
-    u64 dr7 = dr[7];
-    if (!(dr7 & 0xffULL))
-        return false;
-    for (u32 i = 0; i < 4; i++) {
-        if (!((dr7 >> (i * 2)) & 3ULL))
-            continue;
-        if (((dr7 >> (16 + i * 4)) & 3ULL) != 0)
-            return true; // data watchpoint or I/O breakpoint -> TCG
-        u64 addr = c->compat ? (u32)dr[i] : dr[i];
-        Walk w = x86_walk(c->cr3, addr, 0, false);
-        if (w.ok)
-            return true; // execution breakpoint on a mapped page -> TCG
-    }
-    return false;
-}
 
 static void do_mov_dr_read(void) {
     u64 here = rip_here(c->elr - 4);
@@ -9094,16 +10076,16 @@ static void do_mov_dr_write(void) {
         next_dr = (u32)val | DR6_FIXED_1;
     else if (reg == 7)
         next_dr = (u32)val | DR7_FIXED_1;
-    if (c->hybrid && (reg < 4 || reg == 7)) {
-        u64 saved = c->dr[reg];
-        c->dr[reg] = next_dr;
-        if (dr_state_needs_tcg(c->dr)) {
+    u64 saved = c->dr[reg];
+    c->dr[reg] = next_dr;
+    if (reg == 7 || (reg < 4 && (c->dr[7] >> (2 * reg) & 3))) { // (a breakpoint that is off can move without anything else to do)
+        me->passed_rip = ~0ULL;
+        if (!debug_arm_or_qemu()) {
             c->dr[reg] = saved;
+            debug_arm();
             stop(STOP_FALLBACK, here, FB_DR, reg, next_dr);
         }
-        return;
     }
-    c->dr[reg] = next_dr;
 }
 
 static void do_mov_cr_write(void) {
@@ -9117,6 +10099,7 @@ static void do_mov_cr_write(void) {
             if ((v & 0x80000001ULL) != 0x80000001ULL)
                 stop(STOP_UNSUPPORTED, here, 10, v, 0); // paging or protection off
             pt_retain_release();
+            flushed();
             u64 old = c->cr0;
             c->cr0 = v;
             fp_trap_sync();
@@ -9134,13 +10117,14 @@ static void do_mov_cr_write(void) {
         case 3: {
             c->stat_cr3++;
             pt_retain_release();
+            flushed();
             u64 next = next_rip_lit();
             note_event('C', next, v, 0);
             c->cr3 = leg32 ? (u32)v : (v & ~(1ULL << 63));
             // The shadow stays in step with x86 tables through write protection, so a flush needs no work: the x86 TLB
             // may always be emptier than software assumed, and here it simply never holds a stale entry.
             view_switch(cr3_key(c->cr3), view_mode());
-            if (c->hybrid && dr_state_needs_tcg(c->dr))
+            if ((c->dr[7] & 0xffULL) && !debug_arm_or_qemu())
                 stop(STOP_FALLBACK, next, FB_DR, 3, c->cr3);
             c->elr = translate_cached(next);
             break;
@@ -9151,6 +10135,7 @@ static void do_mov_cr_write(void) {
             if (v & ~CR4_OK)
                 stop(STOP_UNSUPPORTED, here, 11, v, 0);
             pt_retain_release();
+            flushed();
             u64 changed = c->cr4 ^ v;
             bool was_avx_dis = view_avx_disabled();
             c->cr4 = v;
@@ -9160,7 +10145,7 @@ static void do_mov_cr_write(void) {
                 mon_unlock();
                 view_switch(cr3_key(c->cr3), view_mode());
                 u64 next = next_rip_lit();
-                if (c->hybrid && dr_state_needs_tcg(c->dr))
+                if ((c->dr[7] & 0xffULL) && !debug_arm_or_qemu())
                     stop(STOP_FALLBACK, next, FB_DR, 4, c->cr4);
                 c->elr = translate_here(next, 0, 0, false);
             } else if (view_avx_disabled() != was_avx_dis) {
@@ -9234,6 +10219,7 @@ static void do_mov_cr_write(void) {
 #define HV_MSR_STIMER0_CONFIG 0x400000B0u
 #define HV_MSR_STIMER0_COUNT 0x400000B1u
 #define HV_MSR_STIMER3_COUNT 0x400000B7u
+#define HV_MSR_GUEST_IDLE 0x400000F0u
 
 #define HV_STATUS_SUCCESS 0ULL
 #define HV_STATUS_INVALID_HYPERCALL_CODE 2ULL
@@ -9259,6 +10245,8 @@ static inline bool hv_active(void) {
     return __atomic_load_n(&hv_blk->magic, __ATOMIC_ACQUIRE) == HV_SHARED_MAGIC &&
            __atomic_load_n(&hv_blk->enabled, __ATOMIC_RELAXED) != 0;
 }
+// As the guest introduced itself: vendor 1 is Microsoft, system 4 Windows NT.
+static bool windows_guest(void) { return hv_active() && __atomic_load_n(&hv_blk->guest_os_id, __ATOMIC_RELAXED) >> 40 == 0x0104; }
 
 static bool udiv128(u64 hi, u64 lo, u64 d, u64 *q, u64 *r);
 
@@ -9564,10 +10552,19 @@ static void hv_stimer_arm_local(int idx) {
     vtimer_arm_earliest();
 }
 
+// Is there anything for hv_stimer_check to do? Not before the earliest deadline, which the hardware timer is set to, while the clock is the one the deadlines were worked out
+// from and the host hasn't reset the timers. This is asked on every way out of the monitor.
+static bool hv_stimer_due(void) {
+    return RSR(cntvct_el0) >= c->hv_stimer_deadline_cnt || c->tsc_counter_offset != me->stimer_counter_offset || c->tsc_ns_offset != me->stimer_ns_offset ||
+           __atomic_load_n(&hv_blk->fast_stimer_ctl, __ATOMIC_RELAXED) >> 1 != me->hv_stimer_reset_gen;
+}
+
 static void hv_stimer_check(void) {
     if (!c->hybrid || !hv_active())
         return;
     hv_stimer_sync_reset();
+    me->stimer_counter_offset = c->tsc_counter_offset;
+    me->stimer_ns_offset = c->tsc_ns_offset;
     bool any_active = false;
     for (int i = 0; i < 4; i++) {
         if (me->stimer[i].fast_owned && me->stimer[i].exp_ns != 0) {
@@ -10276,6 +11273,39 @@ static bool hv_wrmsr(u32 m, u64 v) {
     }
 }
 
+// These calls are for other vCPUs too, and those don't come by here for it. The shadow is always in step, but where to go on after a return, and which tables its address space has in common with others, a
+// vCPU keeps for itself and only looks through on its next way out of the monitor. Once the call is over it mustn't go by what has died since, so that is taken away from here: a return then asks for its
+// block, as if it had never been noted. A vCPU that sleeps or waits in a halt comes out through exit_check.
+static __attribute__((noinline)) void others_let_go(void) {
+    flushed();
+    __asm__ volatile("dmb ish" : : : "memory"); // a vCPU that is seen below to be still in another address space looks at these once it has gone on (view_activate, then exit_check)
+    u32 moves = __atomic_load_n(&c0->code_moves, __ATOMIC_ACQUIRE), epoch = __atomic_load_n(&rs_epoch_shared, __ATOMIC_ACQUIRE);
+    for (u32 cpu = 0; cpu < c0->vcpu_count; cpu++) {
+        EngineCtx *to = (EngineCtx *)(PRIV_VA + OFF_CTX + (u64)cpu * CTX_SLOT);
+        MonCpu *om = (MonCpu *)(PRIV_VA + OFF_MON_CPU + (u64)cpu * CTX_SLOT);
+        u32 vi = __atomic_load_n(&to->view, __ATOMIC_ACQUIRE);
+        if (to == c || vi >= MAX_VIEWS)
+            continue;
+        bool behind = __atomic_load_n(&om->rs_epoch, __ATOMIC_ACQUIRE) != epoch ||
+            __atomic_load_n(&om->rs_gen_seen[vi], __ATOMIC_ACQUIRE) != __atomic_load_n(&views[vi].rs_gen, __ATOMIC_ACQUIRE) + __atomic_load_n(&om->rs_resets, __ATOMIC_ACQUIRE);
+        if (!behind && __atomic_load_n(&to->moves_seen, __ATOMIC_ACQUIRE) == moves) // the second as in flushed
+            continue;
+        if (__atomic_load_n(&to->side, __ATOMIC_ACQUIRE) == SIDE_ASLEEP || (__atomic_load_n(&to->hlt_poll, __ATOMIC_ACQUIRE) & 1u))
+            continue;
+        if (behind) {
+            __atomic_store_n(&to->shared_slot_active, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&to->kern_pml4_active, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&to->shared_pt_epoch, 0, __ATOMIC_RELAXED);
+        }
+        u64 *e = (u64 *)(PRIV_VA + engine_off_rstacks(cpu) + (u64)(vi + 1) * RSTACK_SLOT - RSTACK_BYTES);
+        for (u32 i = 0; i < RSTACK_BYTES / 8; i += 2) // pairs of a return address and the place in the code cache
+            if (__atomic_load_n(&e[i], __ATOMIC_RELAXED) != ~0ULL)
+                __atomic_store_n(&e[i], ~0ULL, __ATOMIC_RELAXED);
+        c->stat_let_go++;
+    }
+    __asm__ volatile("dsb ish" : : : "memory");
+}
+
 static bool try_hv_vmcall(u64 rip) {
     if (!hv_active() || c->cpl != 0)
         return false;
@@ -10375,6 +11405,7 @@ static bool try_hv_vmcall(u64 rip) {
                 if (c->hybrid)
                     notes_drain();
                 __asm__ volatile("dsb ish" : : : "memory");
+                others_let_go();
                 if (code == HVCALL_FLUSH_VIRTUAL_ADDRESS_SPACE)
                     hvc->stat_hc_flush_space++;
                 else
@@ -10401,6 +11432,7 @@ static bool try_hv_vmcall(u64 rip) {
                 if (c->hybrid)
                     notes_drain();
                 __asm__ volatile("dsb ish" : : : "memory");
+                others_let_go();
                 if (code == HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST)
                     hvc->stat_hc_flush_list++;
                 else
@@ -10409,6 +11441,11 @@ static bool try_hv_vmcall(u64 rip) {
                 // TLFS 3.6.2: RepsCompleted (bits 43:32) equals total rep_count on full completion.
                 result = ((u64)rep_count << 32) | HV_STATUS_SUCCESS;
                 break;
+            case 0x8001: // the extended calls: only QEMU knows which memory macOS hasn't had to supply yet. Asked two or three times per boot
+            case 0x8002:
+                if (c->hybrid)
+                    return false;
+                // fallthrough
             default:
                 hvc->stat_hc_unknown++;
                 hvc->last_unknown_code = in_ctrl;
@@ -11179,7 +12216,7 @@ static void rep_page_service(bool movs) {
     u32 size = 32 / (u32)elements;
     u64 count = c->x[1], src = c->x[6], dst = c->x[7];
     if (!count || !c->model_kernel || (c->cpl != 0 && c->cpl != 3) || c->compat > 1 ||
-        c->df != 1 || (c->rflags_sys & RF_TF) || me->smc_held || me->shadow_stepping ||
+        c->df != 1 || (c->rflags_sys & RF_TF) || me->smc_held || me->shadow_stepping || me->one || me->watch_on ||
         c->irq_shadow_rip != ~0ULL || c->stepping || pt_step_slot || c->stop_requested)
         return;
     if (((dst | (movs ? src : 0)) & (size - 1)) ||
@@ -11295,6 +12332,137 @@ static void do_lsl_lar(bool is_lsl) {
 #define HLT_POLL_STEP_TICKS 240u  // 10 us initial step on rapid (<100 us) wakeups
 #define HLT_POLL_MAX_TICKS  2400u // 100 us max adaptive poll window of the 24 MHz counter
 #define HLT_FAST_WAKE_TICKS 2400u // < 100 us sleep grows poll; >= 100 us decays poll gradually (>>= 1)
+// The sleep of hlt, and of reading Hyper-V's guest idle register, for a vCPU with its APIC in here: until an interrupt could be taken now, or with IF clear (only that register) if it were set.
+// `here` is the instruction and `next` the one after it, where the vCPU goes on. If it has to leave in between it starts again at `here`, or at `next` if an interrupt comes to it out there.
+static void sleep_for_irq(u64 here, u64 next) {
+    apic_merge_host();
+    apic_timer_check();
+    hv_stimer_check();
+    if (!apic_ready_vector() && !c->irq_pending) {
+        u32 poll = me->hlt_poll_ticks;
+        if (poll > HLT_POLL_MAX_TICKS)
+            poll = HLT_POLL_MAX_TICKS;
+        if (poll > 0) {
+            u64 until = RSR(cntvct_el0) + poll;
+            u64 apic_dl = (c->apic_lvt_timer & 0x10000) ? 0 : c->apic_deadline_cnt;
+            u64 st_dl = hv_stimer_earliest_deadline();
+            u64 timer_dl = min_nonzero_u64(apic_dl, st_dl);
+            if (timer_dl != 0 && timer_dl < until)
+                until = timer_dl;
+            bool polled = false;
+            wait_open();
+            for (;;) {
+                wait_for_wake(until);
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                apic_merge_host();
+                apic_timer_check();
+                hv_stimer_check();
+                if (apic_ready_vector()) {
+                    c->stat_hlt_polled++;
+                    polled = true;
+                    break;
+                }
+                if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) ||
+                    RSR(cntvct_el0) >= until)
+                    break;
+                apic_dl = (c->apic_lvt_timer & 0x10000) ? 0 : c->apic_deadline_cnt;
+                st_dl = hv_stimer_earliest_deadline();
+                timer_dl = min_nonzero_u64(apic_dl, st_dl);
+                if (timer_dl != 0 && timer_dl < until)
+                    until = timer_dl;
+            }
+            wait_close(); // and the loop below looks once more
+            if (polled || __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
+                u32 grown = poll ? poll * 2u : HLT_POLL_STEP_TICKS;
+                me->hlt_poll_ticks = grown > HLT_POLL_MAX_TICKS ? HLT_POLL_MAX_TICKS : grown;
+            } else if (!__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
+                me->hlt_poll_ticks = poll >> 1;
+            }
+        }
+    }
+    for (;;) {
+        apic_merge_host();
+        apic_timer_check();
+        hv_stimer_check();
+        if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
+            sync_host_irq(true);
+            if (!(c->rflags_sys & RF_IF) && __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE))
+                break; // QEMU keeps its interrupt until IF is set: that's for the guest to do
+        }
+        if (apic_ready_vector() || c->irq_pending)
+            break;
+        if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
+            c->stop_requested = 0;
+            x87_flush_d();
+            rflags_sync_deferred();
+            hv_stimer_stage_handoff();
+            c->hlt_boundary_next_rip = next;
+            c->req_a[0] = here;
+            c->req_r[0] = here;
+            hostcall(HC_BOUNDARY);
+            host_resync();
+            return;
+        }
+        u64 apic_dl = (c->apic_lvt_timer & 0x10000) ? 0 : c->apic_deadline_cnt;
+        u64 st_dl = hv_stimer_earliest_deadline();
+        c->req_a[0] = next;
+        c->req_a[1] = min_nonzero_u64(apic_dl, st_dl);
+        // Mask hardware vtimer while sleeping in HC_HLT: Engine.swift hltCond.wait(until:)
+        // owns the wakeup deadline, preventing a redundant VTIMER_ACTIVATED right on wake.
+        WSR(cntv_ctl_el0, 2);
+        u64 sleep_start = RSR(cntvct_el0);
+        hostcall(HC_HLT);
+        u64 slept = RSR(cntvct_el0) - sleep_start;
+        me->hlt_sleep_ticks += slept;
+        view_drain_stale_pins();
+        apic_merge_host();
+        apic_timer_check();
+        hv_stimer_check();
+        // If OS timedwait woke <= 50 us early before an imminent APIC/STIMER deadline and no
+        // other IRQ arrived, finish the final microseconds in EL1 without a second HC_HLT.
+        if (!apic_ready_vector() && !c->irq_pending &&
+            !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
+            u64 rem_apic_dl = (c->apic_lvt_timer & 0x10000) ? 0 : c->apic_deadline_cnt;
+            u64 rem_st_dl = hv_stimer_earliest_deadline();
+            u64 rem_dl = min_nonzero_u64(rem_apic_dl, rem_st_dl);
+            u64 now_c = RSR(cntvct_el0);
+            if (rem_dl != 0 && rem_dl > now_c && (rem_dl - now_c) <= 1200ULL) {
+                wait_open();
+                for (;;) {
+                    wait_for_wake(rem_dl);
+                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                    apic_merge_host();
+                    apic_timer_check();
+                    hv_stimer_check();
+                    if (apic_ready_vector() ||
+                        __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) ||
+                        __atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) ||
+                        RSR(cntvct_el0) >= rem_dl)
+                        break;
+                }
+                wait_close();
+            }
+        }
+        vtimer_arm_earliest();
+        if (!__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
+            if (slept < HLT_FAST_WAKE_TICKS) {
+                u32 grown = me->hlt_poll_ticks ? me->hlt_poll_ticks * 2u : HLT_POLL_STEP_TICKS;
+                me->hlt_poll_ticks = grown > HLT_POLL_MAX_TICKS ? HLT_POLL_MAX_TICKS : grown;
+            } else {
+                me->hlt_poll_ticks >>= 1;
+            }
+        }
+    }
+    if (c->tr_flushed) {
+        c->tr_flushed = 0;
+        code_cache_reset = true;
+        reset_all_return_stacks();
+    }
+    c->elr = translate_here(next, 0, 0, false);
+}
+
 static bool retry_unknown_code_fetch(void) {
     // See engine_code_fetch_can_retry: a stale fetch of translated code that
     // another vCPU has just written. Re-synchronize this executing alias and
@@ -11333,8 +12501,8 @@ static void mon_sync_body(void) {
     bool page_rep = ec == 0x15 && n == SVC_REP_PAGE;
     if (page_rep && !rep_page_site(c->elr - 4, &page_movs))
         stop(STOP_MONITOR_FAULT, 0, SVC_REP_PAGE, c->elr, 0);
-    if (!page_rep && me->smc_held)
-        __atomic_store_n(&me->smc_held, 0, __ATOMIC_RELEASE);
+    if (!page_rep)
+        smc_let_go();
     if (ec == 0x24) {
         handle_data_abort(true);
     } else if (ec == 0x15) {
@@ -11350,6 +12518,10 @@ static void mon_sync_body(void) {
                 // The literal target sits right after the svc. The stub word (elr-4) is what gets patched.
                 u64 stub = c->elr - 4;
                 u64 target = *lit(c->elr);
+                if (__builtin_expect(me->one, 0)) {
+                    stepped(target, false);
+                    break;
+                }
                 u64 site = stub;
                 if (n == SVC_CALL)
                     site = c->x[R_LR] - 4;
@@ -11357,6 +12529,17 @@ static void mon_sync_body(void) {
                 c->elr = arm;
                 break;
             }
+            case SVC_STEPPED: {
+                u64 next = c->compat ? (u32)c->x[R_S0] : c->x[R_S0];
+                if (me->one)
+                    stepped(next, c->x[R_S1]);
+                else
+                    c->elr = translate_cached(next);
+                break;
+            }
+            case SVC_CODE_STOP:
+                code_stop();
+                break;
             case SVC_LOOKUP_MISS: {
                 u64 target = c->x[R_S0];
                 event_delivered = false;
@@ -11375,6 +12558,10 @@ static void mon_sync_body(void) {
                 c->elr = c->x[16];
                 break;
             case SVC_DEAD: {
+                if (__builtin_expect(me->one, 0)) {
+                    one_again();
+                    break;
+                }
                 // Entry of an invalidated block: find it and go to a fresh translation.
                 u64 entry = c->elr - 4;
                 u64 rip = rip_here(entry);
@@ -11437,134 +12624,7 @@ static void mon_sync_body(void) {
                         stop(STOP_FALLBACK, hlt_rip, FB_HLT, 0, 0);
                     view_drain_stale_pins();
                     if (c->apic_enabled) {
-                        apic_merge_host();
-                        apic_timer_check();
-                        hv_stimer_check();
-                        if (!apic_ready_vector() && !c->irq_pending) {
-                            u32 poll = me->hlt_poll_ticks;
-                            if (poll > HLT_POLL_MAX_TICKS)
-                                poll = HLT_POLL_MAX_TICKS;
-                            if (poll > 0) {
-                                u64 until = RSR(cntvct_el0) + poll;
-                                u64 apic_dl = (c->apic_lvt_timer & 0x10000) ? 0 : c->apic_deadline_cnt;
-                                u64 st_dl = hv_stimer_earliest_deadline();
-                                u64 timer_dl = min_nonzero_u64(apic_dl, st_dl);
-                                if (timer_dl != 0 && timer_dl < until)
-                                    until = timer_dl;
-                                bool polled = false;
-                                for (;;) {
-                                    while (!apic_host_any_relaxed() &&
-                                           !__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
-                                           !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED) &&
-                                           RSR(cntvct_el0) < until)
-                                        __asm__ volatile("yield");
-                                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-                                    apic_merge_host();
-                                    apic_timer_check();
-                                    hv_stimer_check();
-                                    if (apic_ready_vector()) {
-                                        c->stat_hlt_polled++;
-                                        polled = true;
-                                        break;
-                                    }
-                                    if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) ||
-                                        __atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) ||
-                                        RSR(cntvct_el0) >= until)
-                                        break;
-                                    apic_dl = (c->apic_lvt_timer & 0x10000) ? 0 : c->apic_deadline_cnt;
-                                    st_dl = hv_stimer_earliest_deadline();
-                                    timer_dl = min_nonzero_u64(apic_dl, st_dl);
-                                    if (timer_dl != 0 && timer_dl < until)
-                                        until = timer_dl;
-                                }
-                                if (polled || __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
-                                    u32 grown = poll ? poll * 2u : HLT_POLL_STEP_TICKS;
-                                    me->hlt_poll_ticks = grown > HLT_POLL_MAX_TICKS ? HLT_POLL_MAX_TICKS : grown;
-                                } else if (!__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
-                                    me->hlt_poll_ticks = poll >> 1;
-                                }
-                            }
-                        }
-                        for (;;) {
-                            apic_merge_host();
-                            apic_timer_check();
-                            hv_stimer_check();
-                            if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE))
-                                sync_host_irq(true);
-                            if (apic_ready_vector() || c->irq_pending)
-                                break;
-                            if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
-                                c->stop_requested = 0;
-                                x87_flush_d();
-                                rflags_sync_deferred();
-                                hv_stimer_stage_handoff();
-                                c->hlt_boundary_next_rip = next;
-                                c->req_a[0] = hlt_rip;
-                                c->req_r[0] = hlt_rip;
-                                hostcall(HC_BOUNDARY);
-                                host_resync();
-                                goto hlt_done;
-                            }
-                            u64 apic_dl = (c->apic_lvt_timer & 0x10000) ? 0 : c->apic_deadline_cnt;
-                            u64 st_dl = hv_stimer_earliest_deadline();
-                            c->req_a[0] = next;
-                            c->req_a[1] = min_nonzero_u64(apic_dl, st_dl);
-                            // Mask hardware vtimer while sleeping in HC_HLT: Engine.swift hltCond.wait(until:)
-                            // owns the wakeup deadline, preventing a redundant VTIMER_ACTIVATED right on wake.
-                            WSR(cntv_ctl_el0, 2);
-                            u64 sleep_start = RSR(cntvct_el0);
-                            hostcall(HC_HLT);
-                            u64 slept = RSR(cntvct_el0) - sleep_start;
-                            me->hlt_sleep_ticks += slept;
-                            view_drain_stale_pins();
-                            apic_merge_host();
-                            apic_timer_check();
-                            hv_stimer_check();
-                            // If OS timedwait woke <= 50 us early before an imminent APIC/STIMER deadline and no
-                            // other IRQ arrived, finish the final microseconds in EL1 without a second HC_HLT.
-                            if (!apic_ready_vector() && !c->irq_pending &&
-                                !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
-                                !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
-                                u64 rem_apic_dl = (c->apic_lvt_timer & 0x10000) ? 0 : c->apic_deadline_cnt;
-                                u64 rem_st_dl = hv_stimer_earliest_deadline();
-                                u64 rem_dl = min_nonzero_u64(rem_apic_dl, rem_st_dl);
-                                u64 now_c = RSR(cntvct_el0);
-                                if (rem_dl != 0 && rem_dl > now_c && (rem_dl - now_c) <= 1200ULL) {
-                                    for (;;) {
-                                        while (RSR(cntvct_el0) < rem_dl &&
-                                               !apic_host_any_relaxed() &&
-                                               !__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
-                                               !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED))
-                                            __asm__ volatile("yield");
-                                        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-                                        apic_merge_host();
-                                        apic_timer_check();
-                                        hv_stimer_check();
-                                        if (apic_ready_vector() ||
-                                            __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) ||
-                                            __atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) ||
-                                            RSR(cntvct_el0) >= rem_dl)
-                                            break;
-                                    }
-                                }
-                            }
-                            vtimer_arm_earliest();
-                            if (!__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
-                                if (slept < HLT_FAST_WAKE_TICKS) {
-                                    u32 grown = me->hlt_poll_ticks ? me->hlt_poll_ticks * 2u : HLT_POLL_STEP_TICKS;
-                                    me->hlt_poll_ticks = grown > HLT_POLL_MAX_TICKS ? HLT_POLL_MAX_TICKS : grown;
-                                } else {
-                                    me->hlt_poll_ticks >>= 1;
-                                }
-                            }
-                        }
-                        if (c->tr_flushed) {
-                            c->tr_flushed = 0;
-                            code_cache_reset = true;
-                            reset_all_return_stacks();
-                        }
-                        c->elr = translate_here(next, 0, 0, false);
-                    hlt_done:
+                        sleep_for_irq(hlt_rip, next);
                         break;
                     }
                     // Legacy hybrid fallback when in-VM APIC is disabled.
@@ -11687,6 +12747,18 @@ static void mon_sync_body(void) {
                 }
                 u64 v;
                 u32 msr = (u32)c->x[1];
+                if (msr == HV_MSR_GUEST_IDLE && c->hybrid && hv_active() && (hv_blk->feat_eax & HV_FEAT_GUEST_IDLE)) {
+                    // Windows switches the clock tick of an idle processor off only for this state, not for hlt. The result is there before the sleep, as an interrupt outside goes on behind it.
+                    u64 here = rip_here(c->elr - 4), next = here + c->x[R_S0];
+                    c->stat_guest_idle++;
+                    c->x[0] = 0;
+                    c->x[2] = 0;
+                    if (c->apic_enabled && !me->one) { // else it is over at once, which the guest has to expect
+                        view_drain_stale_pins();
+                        sleep_for_irq(here, c->compat ? (u32)next : next);
+                    }
+                    break;
+                }
                 if (c->hybrid && msr_is_zero_read(msr)) {
                     c->x[0] = 0;
                     c->x[2] = 0;
@@ -11790,6 +12862,7 @@ static void mon_sync_body(void) {
             case SVC_INVLPG:
             case SVC_INVPCID:
                 pt_retain_release(); // ends what pt_retain_begin kept, as it would end a TLB entry
+                flushed();
                 break; // otherwise the shadow is always in step: see the CR3 note
             case SVC_WBINVD:
                 break;
@@ -12043,16 +13116,18 @@ static void mon_sync_body(void) {
             c->stat_nm++;
             deliver(7, 0, false, rip_here(c->elr), false);
         }
-    } else if (ec == 0x30) { // hardware breakpoint at target x86 boundary
-        bp_off();
-    } else if (ec == 0x32) { // software step
+    } else if (ec == 0x30 || ec == 0x32) { // a breakpoint, or a single step
         if (pt_step_slot)
             shadow_write_finish();
+    } else if (ec == 0x34) { // a watchpoint
+        watch_hit();
     } else if (ec == 0x20 || ec == 0x22 || ec == 0x26) {
         stop(STOP_MONITOR_FAULT, 0, c->esr, c->far, c->elr); // translated code cannot fetch or align wrong: an engine bug
     } else {
         stop(STOP_MONITOR_FAULT, 0, c->esr, c->far, c->elr);
     }
+    if (__builtin_expect(me->one, 0) && !one_inside(c->elr))
+        one_left();
     // An invalidated block's entry trap relinks the same x86 instruction;
     // it has not executed even if the new ARM PC is an exact x86 boundary.
     // A retryable data abort or internal REP service can also make no progress.
@@ -12065,6 +13140,8 @@ static void mon_sync_body(void) {
             u32 k = c->stat_pt_writes != prof_pt ? 0 : c->stat_fills != prof_fill ? 1 : c->stat_mmio + c->stat_mmio_vm != prof_dev ? 2 : 3;
             c->prof_abort_ticks[k] += prof_dt;
             c->prof_abort_n[k]++;
+            if (!k && me->pt_kind)
+                c->prof_pt_kind_ticks[(me->pt_kind - 1) / 6][(me->pt_kind - 1) % 6] += prof_dt;
         }
     }
 }
@@ -12079,8 +13156,7 @@ static void mon_irq_body(void) {
     me->deopt_synced = false;
     c->irq_ack_gen++;
     view_drain_stale_pins();
-    if (me->smc_held)
-        __atomic_store_n(&me->smc_held, 0, __ATOMIC_RELEASE);
+    smc_let_go();
     // The host raised the virtual IRQ line: a timer expiry, new vectors in the host IRR, an ExtINT, or a request to stop.
     // The timer rearms first, because the host unmasks the virtual timer in this call and an expired compare would fire again.
     apic_timer_check();
@@ -12119,15 +13195,17 @@ void mon_init(void) {
     me->xsave_gpa_page = 0;
     hv_stimer_sync_reset();
     memset(me->cpuid_cache, 0, sizeof(me->cpuid_cache));
-    me->hw_bp_active = false;
-    me->hw_bp_ok = false;
-    u64 dfr0 = RSR(id_aa64dfr0_el1);
-    if (((dfr0 >> 12) & 0xf) >= 1) {
-        WSR(dbgbcr0_el1, 0);
-        WSR(dbgbvr0_el1, 0);
-        (void)RSR(dbgbvr0_el1);
-        me->hw_bp_ok = true;
-    }
+    me->bps = (u32)(RSR(id_aa64dfr0_el1) >> 12 & 0xf) + 1;
+    if (me->bps > MAX_BPS)
+        me->bps = MAX_BPS;
+    me->bps_on = me->bps;
+    bp_off();
+    me->watch_set = 15;
+    watch_load(0);
+    for (u32 i = 0; i < 4; i++)
+        me->exec_va[i] = ~0ULL;
+    debug_reset();
+    WSR(mdscr_el1, MDSCR_MDE);
     WSR(cntkctl_el1, 2); // EL0VCTEN: rdtsc in translated code reads the virtual counter
     u64 *desc_hole = (u64 *)PRIV(OFF_MON_DATA + (1ULL << 20));
     hole_entry_priv = desc_hole[0];
@@ -12162,7 +13240,12 @@ void mon_init(void) {
     if (c->compat)
         for (int i = 0; i < 8; i++)
             c->x[i] = (u32)c->x[i];
-    c->elr = translate_here(entry, 0, 0, false);
+    if (!debug_arm_or_qemu())
+        stop(STOP_FALLBACK, entry, FB_DR, 7, c->dr[7]);
+    if ((c->rflags_sys & (RF_TF | RF_RF)) && me->debug_on)
+        go_on_at(entry);
+    else
+        c->elr = translate_here(entry, 0, 0, false);
     exit_check(false, false);
     mon_x87_prepare_enter();
     mon_enter_guest();

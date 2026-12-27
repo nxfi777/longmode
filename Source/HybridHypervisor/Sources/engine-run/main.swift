@@ -31,6 +31,8 @@ do {
         let image = try MachOImage(bytes: [UInt8](Data(contentsOf: URL(fileURLWithPath: arguments[3]))))
         var smpOptions = EngineOptions()
         smpOptions.useTSO = ProcessInfo.processInfo.environment["ENGINE_NO_TSO"] == nil
+        smpOptions.preciseFlags = ProcessInfo.processInfo.environment["ENGINE_FAST_FLAGS"] == nil
+        smpOptions.tzcntLzcnt = ProcessInfo.processInfo.environment["ENGINE_TZCNT"] != nil
         smpOptions.codeCacheBytes = UInt64(ProcessInfo.processInfo.environment["ENGINE_CC_BYTES"] ?? "") ?? 0
         exit(try SMPGuest(options: smpOptions, count: UInt32(arguments[2]) ?? 2).run(image: image))
     }
@@ -38,6 +40,7 @@ do {
         let image = try MachOImage(bytes: [UInt8](Data(contentsOf: URL(fileURLWithPath: arguments[2]))))
         var kernelOptions = EngineOptions()
         kernelOptions.useTSO = ProcessInfo.processInfo.environment["ENGINE_NO_TSO"] == nil
+        kernelOptions.preciseFlags = ProcessInfo.processInfo.environment["ENGINE_FAST_FLAGS"] == nil
         kernelOptions.codeCacheBytes = UInt64(ProcessInfo.processInfo.environment["ENGINE_CC_BYTES"] ?? "") ?? 0
         kernelOptions.shadowPoolPages = UInt32(ProcessInfo.processInfo.environment["ENGINE_POOL_PAGES"] ?? "") ?? 0
         kernelOptions.tzcntLzcnt = ProcessInfo.processInfo.environment["ENGINE_TZCNT"] != nil  // as -cpu max under TCG, for the compat kernel's comparison

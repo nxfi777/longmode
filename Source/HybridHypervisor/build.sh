@@ -22,7 +22,10 @@ fi
 cc=(xcrun clang -target arm64-apple-macos11 -march=armv8.5-a+crc -O2 -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only
     -fno-unwind-tables -fno-asynchronous-unwind-tables -ffixed-x18 -Wall -Wextra -Wno-unused-function
     -I"$here/Sources/CEngine/include")
-"${cc[@]}" -c "$here/Monitor/monitor.c" -o "$out/monitor.o"
+# monitor.profdata: how often each branch ran while Windows started, opened programs and debugged one. It decides what lies on the straight way; a function changed since then is
+# compiled without it.
+profile=(-fprofile-use="$here/monitor.profdata" -mllvm -static-func-full-module-prefix=false -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin)
+"${cc[@]}" $profile -c "$here/Monitor/monitor.c" -o "$out/monitor.o"
 xcrun clang -target arm64-apple-macos11 -march=armv8.5-a+crc -c "$here/Monitor/vectors.s" -o "$out/vectors.o"
 xcrun ld -arch arm64 -preload -e _mon_init -no_uuid -pagezero_size 0 \
     -segaddr __TEXT 0xF00000000000 -segaddr __DATA 0xF00000200000 -segaddr __EL0 0xF00000400000 \

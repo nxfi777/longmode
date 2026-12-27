@@ -3648,6 +3648,7 @@ stop_scan:
         if (t.kind == TK_NOP)
             continue;
         if (t.kind == TK_INT) {
+            tr_zext8_mask = tr_zext16_mask = 0; // known before the run; an instruction in it may have written the register since
             emit_int(in, live_after[start_idx + i]);
             region_mutated = true;
             continue;

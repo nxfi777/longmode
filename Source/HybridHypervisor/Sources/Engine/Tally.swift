@@ -608,7 +608,8 @@ public final class Tally: @unchecked Sendable {
             "view lookup tables emptied: \(t.hash_refills) as full, \(t.hash_forgets) forgetting a shared directory. Code cache resets: \(t.cache_resets), and of its private part \(t.cache_private_resets). Block map rebuilds: \(t.map_rebuilds)\n"
         o += "stopped for another vCPU's exclusive section: \(exclusiveStops.pointee)\n"
         o += String(format: "dead blocks reused: %llu. Direct calls between keys given a lookup: %llu\n", t.reused, t.call_tails)
-        o += String(format: "this vCPU waited for the translator lock %llu times, %.2f s\n\n", engine.translatorWaits, seconds(engine.translatorWaitTicks))
+        o += String(format: "blocks built without the translator lock: %llu, built again with it: %llu, publishing them took %.2f s. Return points entered: %llu\n", t.outside, t.outside_again, seconds(t.publish_ns), t.ret_entries)
+        o += String(format: "this vCPU waited for the translator lock %llu times, %.2f s, and left for an interrupt %llu times\n\n", engine.translatorWaits, seconds(engine.translatorWaitTicks), engine.translatorBusyReplies)
         o += String(format: "page invalidations: %llu, %.2f s waiting for the translator lock, %.2f s in all\n\n", engine.invalidations, seconds(engine.invalidationWaitTicks), seconds(engine.invalidationTicks))
         o += "== why blocks died: blocks, of those with the page still on the same frame, calls ==\n"
         let killed = withUnsafeBytes(of: t.killed) { Array($0.bindMemory(to: UInt64.self)) }
@@ -659,6 +660,15 @@ public final class Tally: @unchecked Sendable {
             monitorTicks &+= abortTicks[k]
             o += String(format: "%12llu %10.2f %10.2f  %@\n", abortN[k], total, total * 1e6 / Double(max(abortN[k], 1)), name)
         }
+        let kindN = withUnsafeBytes(of: c.stat_pt_kind) { Array($0.bindMemory(to: UInt64.self)) }
+        let kindTicks = withUnsafeBytes(of: c.prof_pt_kind_ticks) { Array($0.bindMemory(to: UInt64.self)) }
+        o += "page-table stores by how and what: count, total s, us each (\(c.stat_pt_tlbi) took translations out of the TLBs)\n"
+        for (h, how) in ["without a lock", "table locks", "monitor lock"].enumerated() {
+            for (k, what) in ["empty stays empty", "empty becomes present", "present becomes empty", "software bits", "accessed, dirty", "frame, permission"].enumerated() where kindN[h * 6 + k] != 0 {
+                let total = seconds(kindTicks[h * 6 + k])
+                o += String(format: "%12llu %10.2f %10.2f  ptkind %@: %@\n", kindN[h * 6 + k], total, total * 1e6 / Double(kindN[h * 6 + k]), how, what)
+            }
+        }
         monitorTicks &+= c.prof_irq_ticks
         o += String(format: "%12llu %10.2f %10.2f  interrupts\n", c.prof_irq_n, seconds(c.prof_irq_ticks), seconds(c.prof_irq_ticks) * 1e6 / Double(max(c.prof_irq_n, 1)))
         o += String(format: "monitor total %.2f s\n", seconds(monitorTicks))
@@ -670,13 +680,14 @@ public final class Tally: @unchecked Sendable {
         let counters: [(String, UInt64)] = [
             ("vm exits", engine.exitCount), ("fallbacks", fallbacks), ("boundary stops", boundaries),
             ("links made in the monitor", c.stat_links_here),
+            ("shared blocks found in the monitor", c.stat_fills_here), ("  refused", c.stat_fills_refused),
             ("deepest monitor stack, bytes", c.stat_stack_deepest),
             ("shadow fills", c.stat_fills),
             ("dirty upgrades", c.stat_dirty), ("smc", c.stat_smc), ("page faults delivered", c.stat_pf_delivered),
             ("cr3 writes", c.stat_cr3),
             ("iret", c.stat_iret), ("syscall", c.stat_syscall), ("interrupts delivered", c.stat_irq),
             ("arm steps to a boundary", c.stat_steps),
-            ("hlts ended by an interrupt while polling", c.stat_hlt_polled),
+            ("hlts ended by an interrupt while polling", c.stat_hlt_polled), ("sleeps in the guest idle register", c.stat_guest_idle), ("vCPUs cleared by another's flush", c.stat_let_go), ("flushes after code had died or moved", c.stat_flushes_moved), ("code pages marked before they were translated", c.stat_marks_ahead), ("translated again, as the mark had gone", c.stat_ahead_lost),
             ("mmio through the host", c.stat_mmio), ("#NM from CR0.TS", c.stat_nm),
             ("code frames noted by DMA or TCG", c.stat_note_code),
             ("table frames noted by DMA or TCG", c.stat_note_pt), ("view evictions", c.stat_view_evictions),
@@ -684,8 +695,17 @@ public final class Tally: @unchecked Sendable {
             ("hugepage 2M block fills", c.stat_hp_2m_fills),
             ("hugepage 2M block splits", c.stat_hp_2m_splits),
             ("hugepage 64K cont fills", c.stat_hp_64k_fills),
-            ("hugepage 64K cont breaks", c.stat_hp_64k_breaks)
-        ]
+            ("hugepage 64K cont breaks", c.stat_hp_64k_breaks),
+            ("code pages' accessed bits kept", c.stat_pt_age_kept), ("entries filled as they were stored", c.stat_pt_store_fills),
+            ("places noted to go back to", c.stat_resume_noted), ("returns into the middle of a block", c.stat_resumed),
+            ("lock taken: other", c.stat_mon_locks.0), ("lock taken: view switch", c.stat_mon_locks.1), ("lock taken: before translating", c.stat_mon_locks.2),
+            ("lock taken: translating", c.stat_mon_locks.3), ("lock taken: fault", c.stat_mon_locks.4), ("lock taken: table store", c.stat_mon_locks.5),
+            ("no lock: shared block filled in", c.stat_mon_less.0), ("no lock: link", c.stat_mon_less.1), ("no lock: end of a translation", c.stat_mon_less.2),
+            ("no lock: marked entry changed", c.stat_mon_less.3),
+            ("unlinked: changed meanwhile", c.stat_unlinked.0), ("unlinked: no block there", c.stat_unlinked.1), ("unlinked: not its start", c.stat_unlinked.2),
+            ("unlinked: from no block", c.stat_unlinked.3), ("unlinked: out of reach", c.stat_unlinked.4), ("unlinked: lost the exchange", c.stat_unlinked.5),
+            ("programs started", c.stat_view_programs), ("with the number of their last run", c.stat_view_again)
+        ] + (0 ..< 40).filter { engine.requests[$0] != 0 }.map { ("ask " + ["jump", "branch", "call", "lookup", "other"][$0 / 8] + ": " + Engine.requestNames[$0 % 8], engine.requests[$0]) }
         for (name, value) in counters {
             o += name.padding(toLength: 34, withPad: " ", startingAt: 0) + perSecond(value) + "\n"
         }

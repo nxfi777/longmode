@@ -3,7 +3,9 @@
 #include <stddef.h>
 #include "tr_internal.h"
 
+#ifndef TR_PER_THREAD
 bool tr_muldiv_hi_live = true;
+#endif
 
 // ---- basics ----
 void movimm(int rd, u64 v) {
@@ -146,20 +148,27 @@ static void add_disp(int sf, int rd, int rn, i64 disp) {
     }
 }
 
-static struct {
+typedef struct {
     bool valid;
     bool is_const;
     u8 sf, base, index, scale;
     u32 const_val;
-} tr_ad_cache;
-static bool tr_ad_cache_enabled = true;
+    bool off;
+} AdCache;
+#ifdef TR_PER_THREAD
+#define tr_ad_cache (*TR_WORK_AT(AdCache, TR_WORK_INT))
+_Static_assert(TR_WORK_INT + sizeof(AdCache) <= TR_WORK_SSE, "a file's state must end where the next one's starts");
+#else
+static AdCache tr_ad_cache;
+#endif
+#define tr_ad_cache_enabled (!tr_ad_cache.off)
 
 void tr_ad_cache_forget(void) {
     tr_ad_cache.valid = false;
 }
 
 void tr_ad_cache_set_enabled(bool enabled) {
-    tr_ad_cache_enabled = enabled;
+    tr_ad_cache.off = !enabled;
     if (!enabled)
         tr_ad_cache.valid = false;
 }
@@ -394,6 +403,12 @@ void gpr_write(int reg, int sz, bool high, int src) {
         bfi(1, reg - 4, src, 8, 8);
     else
         bfi(1, reg, src, 0, 8);
+}
+
+// Is all of a register above its low byte or low half known to be zero? Then a new value for that part is a new value for the register, in one instruction and
+// without waiting for the old one.
+static inline bool zeros_above(int reg, int sz) {
+    return ((sz == 1 ? tr_zext8_mask : sz == 2 ? tr_zext16_mask : 0u) >> reg) & 1u;
 }
 
 void tr_emit_parity_raw_bit0(int rd, int src_r) {
@@ -641,6 +656,47 @@ static void emit_alu(const Insn *in, int live) {
         return;
     }
 
+    // Results that don't depend on the operand. x86 processors know the first as a new zero, and compilers rely on it to end a chain of
+    // dependencies; an ARM eor or sub of a register with itself waits for that register. The other two are how compilers write a constant
+    // in few bytes: the value read makes no difference, and a fault for a page that isn't there counts as one of the write on x86 anyway.
+    bool zero = (alu == ALU_XOR || alu == ALU_SUB) && !mem && !in->has_imm && in->reg == in->rm && in->high_reg == in->high_rm;
+    bool ones = alu == ALU_OR && in->has_imm && (sz == 8 ? (i64)in->imm == -1 : ((u64)in->imm + 1) << (64 - sz * 8) == 0);
+    if (zero || ones || (alu == ALU_AND && in->has_imm && (u64)in->imm << (64 - sz * 8) == 0)) {
+        int v = XZR;
+        Addr to = {0};
+        if (mem)
+            to = addr_prepare(in, sz);
+        if (ones && (mem || live))
+            movimm(v = S2, sf ? ~0ULL : 0xffffffffULL);
+        if (mem) {
+            ldst(0, sz, v, to);
+        } else if (narrow) {
+            int r = in->rm, at = in->high_rm ? 8 : 0;
+            if (in->high_rm)
+                r -= 4;
+            u32 enc;
+            u64 field = (sz == 1 ? 0xffULL : 0xffffULL) << at;
+            logimm(ones ? field : ~field, 1, &enc);
+            E((ones ? 0xB2000000u : 0x92000000u) | enc | (u32)r << 5 | (u32)r);
+        } else if (ones)
+            movimm(in->rm, sf ? ~0ULL : 0xffffffffULL);
+        else
+            mov_reg(0, in->rm, XZR);
+        if (live & F_NZCV) {
+            if (ones) {
+                logic_reg(sf, 3, 0, XZR, v, v); // N, not Z
+                if (live & F_C)
+                    cfinv();
+            } else
+                add_reg(0, 1, 1, XZR, XZR, XZR, 0); // cmp wzr, wzr: Z, and no borrow
+        }
+        if (live & F_A)
+            mov_reg(0, R_AF, v);
+        if (live & F_P)
+            mov_reg(0, R_PF, v);
+        return;
+    }
+
     Addr a = {0};
     if (mem) {
         a = addr_prepare(in, sz);
@@ -882,10 +938,6 @@ static void emit_alu(const Insn *in, int live) {
                 mov_reg(0, R_PF, d);
             return;
         }
-        if (alu == ALU_XOR && dst == src && dst_is_reg && !mem && !(live & F_P) && !live) {
-            mov_reg(sf, rd, XZR);
-            return;
-        }
         if (arith || alu == ALU_ADC || alu == ALU_SBB) {
             if (live & F_A)
                 logic_reg(1, 2, 0, R_AF, dst, src);
@@ -1082,6 +1134,16 @@ static void emit_alu(const Insn *in, int live) {
         if (live & F_P)
             mov_reg(0, R_PF, S2);
         ldst(0, sz, S2, a);
+        return;
+    }
+    // Part of a register, and nothing but its own bits can change: or and xor with zeros above, and where the register has zeros there itself. The flags of
+    // these three come from the result.
+    if (narrow && wb && dst_is_reg && !dst_high &&
+        (alu == ALU_AND ? zeros_above(dst_gpr, sz)
+                        : (alu == ALU_OR || alu == ALU_XOR) && (use_imm || mem || (in->to_reg ? in->high_rm : in->high_reg) || zeros_above(src, sz)))) {
+        logic_reg(alu != ALU_AND, alu == ALU_AND ? 0 : alu == ALU_OR ? 1 : 2, 0, dst_gpr, dst_gpr, src);
+        if (live)
+            alu_flags(alu, sz, live, dst_gpr, src, dst_gpr);
         return;
     }
     bool need_r = wb || (live & F_P) || alu == ALU_OR || alu == ALU_XOR;
@@ -3413,6 +3475,67 @@ static void emit_rle_fill_upto63(int dst_reg, int len_reg, int fill_reg) {
     *b1 |= ((u32)(tr_cc - b1) & 0x3fffu) << 5;
 }
 
+// The instruction by itself, or one round of a repeated one: then x16 says where x86 goes on, and x17 whether that is here again.
+static void emit_string_round(const Insn *in, int live, int sf, bool addr32) {
+    int sz = in->sz, sub = in->sub, ls = log2sz(sz);
+    Addr rsi = {.base = addr32 ? S3 : 6}, rdi = {.base = addr32 ? AD : 7};
+    u32 *none = tr_cc;
+    if (in->rep)
+        cbz(0, sf, 1, 0);
+    tr_ad_cache_forget();
+    E(0xF9400000u | (u32)(offsetof(EngineCtx, df) / 8) << 10 | CTX << 5 | S4);
+    if (ls)
+        lsl_imm(1, S4, S4, ls);
+    if (addr32) {
+        mov_reg(0, S3, 6);
+        mov_reg(0, AD, 7);
+    }
+    switch (sub) {
+        case 0: // movs
+            ldst(1, sz, S2, rsi);
+            ldst(0, sz, S2, rdi);
+            break;
+        case 1: // cmps: [rsi] minus [rdi]
+            ldst(1, sz, S0, rsi);
+            ldst(1, sz, S1, rdi);
+            break;
+        case 2: // stos
+            ldst(0, sz, 0, rdi);
+            break;
+        case 3: // lods
+            ldst(1, sz, S2, rsi);
+            gpr_write(0, sz, false, S2);
+            break;
+        case 4: // scas: rax minus [rdi]
+            ldst(1, sz, S0, rdi);
+            break;
+    }
+    if (sub == 0 || sub == 1 || sub == 3)
+        add_reg(sf, 0, 0, 6, 6, S4, 0);
+    if (sub != 3)
+        add_reg(sf, 0, 0, 7, 7, S4, 0);
+    if (sub == 1 || sub == 4) {
+        int a = sub == 1 ? S0 : 0, b = sub == 1 ? S1 : S0;
+        alu_value(ALU_SUB, sz, S2, a, b);
+        alu_flags(ALU_SUB, sz, live, a, b, S2);
+    }
+    if (!in->rep)
+        return;
+    add_imm(sf, 1, 0, 1, 1, 1);
+    u32 *last = tr_cc;
+    cbz(0, sf, 1, 0);
+    u32 *found = tr_cc;
+    if (sub == 1 || sub == 4)
+        b_cond(in->rep == 0xF3 ? 1 : 0, 0); // repe goes on while they are equal
+    movimm(S0, in->rip);
+    movimm(S1, 1);
+    svc(SVC_STEPPED);
+    *none |= ((u32)(tr_cc - none) & 0x7ffff) << 5;
+    *last |= ((u32)(tr_cc - last) & 0x7ffff) << 5;
+    if (sub == 1 || sub == 4)
+        *found |= ((u32)(tr_cc - found) & 0x7ffff) << 5;
+}
+
 static void emit_string(const Insn *in, int live) {
     int sz = in->sz, sub = in->sub, ls = log2sz(sz);
     if (in->addr16 || in->seg) {
@@ -3422,6 +3545,10 @@ static void emit_string(const Insn *in, int live) {
     bool addr32_64 = (!tr_compat && in->addr32);
     int cnt_sf = (!tr_compat && !in->addr32) ? 1 : 0;
     int sf = cnt_sf;
+    if (tr_step) {
+        emit_string_round(in, live, cnt_sf, addr32_64);
+        return;
+    }
     u32 *start = tr_cc;
     u32 *skip = 0;
     Addr rsi = {.base = addr32_64 ? S3 : 6}, rdi = {.base = addr32_64 ? AD : 7};
@@ -4115,6 +4242,8 @@ static void emit_mov(const Insn *in) {
                 movimm(rd, (u64)in->imm);
             else if (sz == 4)
                 movimm(rd, (u64)in->imm & 0xffffffffULL);
+            else if (!hi && zeros_above(rd, sz))
+                movimm(rd, (u64)in->imm & (sz == 2 ? 0xffff : 0xff));
             else {
                 movimm(S0, (u64)in->imm & (sz == 2 ? 0xffff : 0xff));
                 gpr_write(rd, sz, hi, S0);
@@ -4133,14 +4262,23 @@ static void emit_mov(const Insn *in) {
         if (!in->high_reg && !in->high_rm && sz == 4 && in->reg == in->rm &&
             (tr_compat || ((tr_zext32_cur >> in->reg) & 1u)))
             return;
+        int rd = in->to_reg ? in->reg : in->rm;
+        bool hi = in->to_reg ? in->high_reg : in->high_rm;
         int src = gpr_read(in->to_reg ? in->rm : in->reg, sz, in->to_reg ? in->high_rm : in->high_reg, S0);
-        gpr_write(in->to_reg ? in->reg : in->rm, sz, in->to_reg ? in->high_reg : in->high_rm, src);
+        if (sz < 4 && !hi && zeros_above(rd, sz)) {
+            if (src == S0 || zeros_above(src, sz))
+                mov_reg(0, rd, src);
+            else
+                uext(rd, src, sz);
+            return;
+        }
+        gpr_write(rd, sz, hi, src);
     } else {
         Addr a = addr_prepare(in, sz);
         if (!in->to_reg) {
             int src = gpr_read(in->reg, sz, in->high_reg, S0);
             ldst(0, sz, src, a);
-        } else if (sz >= 4)
+        } else if (sz >= 4 || (!in->high_reg && zeros_above(in->reg, sz)))
             ldst(1, sz, in->reg, a);
         else {
             ldst(1, sz, S0, a);
@@ -4479,6 +4617,62 @@ static void emit_pop(const Insn *in) {
     add_imm(!tr_compat, 0, 0, 4, 4, sz);
 }
 
+// pext and pdep with a mask that isn't known. below(k) is how many of the bits under k the mask leaves out: pext brings bit k down by so many places, and pdep takes it up. That is done in one step for
+// each bit of below(k), with no branch: how long it takes depends neither on the mask nor on the value. t for step i has the places where bit i of below(k) is set. That is the parity of the marks at or
+// under k: there is one behind each bit left out, and of those every other one stays for the next step. A carry-less product with all ones has the parities. A bit's places on its way have the same
+// upper bits of below() as its last one, so t doesn't have to move along with them.
+// Only v24 and v25: the others may hold upper halves of ymm8-15 here.
+static void emit_pext_pdep(int sf, bool dep, int rd, int x, int mask) {
+    const int steps = sf ? 6 : 5;
+    static const u8 kept[4] = {S4, S5, S0, LR}; // pdep needs the last t first
+    if (dep) { // only as many bits as the mask has. The byte is their number less 64, and a shift right by 64 leaves nothing
+        E((sf ? 0x9E670000u : 0x1E270000u) | (u32)mask << 5 | V_S0); // fmov d24, mask
+        E(0x0E205800u | V_S0 << 5 | V_S0);                           // cnt  v24.8b, v24.8b
+        E(0x0E31B800u | V_S0 << 5 | V_S0);                           // addv b24, v24.8b
+        E(0x0F06E400u | V_S1);                                       // movi v25.8b, #0xc0
+        E(0x0E208400u | V_S1 << 16 | V_S0 << 5 | V_S0);              // add  v24.8b, v24.8b, v25.8b
+        E(0x6F07E7E0u | V_S1);                                       // movi v25.2d, #-1
+        E(0x7EE04400u | V_S0 << 16 | V_S1 << 5 | V_S1);              // ushl d25, d25, d24
+        E(0x9E660000u | V_S1 << 5 | S1);                             // fmov S1, d25
+        logic_reg(sf, 0, 0, S1, S1, x);
+    } else
+        logic_reg(sf, 0, 0, S1, x, mask);
+    logic_reg(1, 1, 1, S3, XZR, mask); // ~mask
+    lsl_imm(1, S3, S3, 1);
+    E(0x9E670000u | S3 << 5 | V_S0); // the marks
+    for (int i = 0; i < steps; i++) {
+        int t = dep && i < steps - 2 ? kept[i] : S3;
+        if (i == steps - 1) { // at most one mark is left that matters: all from there on
+            if (dep)
+                break;
+            E(0x9E660000u | V_S0 << 5 | S3);
+            add_reg(1, 1, 0, S3, XZR, S3, 0);
+        } else {
+            E(0x6F07E7E0u | V_S1);                           // movi  v25.2d, #-1
+            E(0x0EE0E000u | V_S1 << 16 | V_S0 << 5 | V_S1);  // pmull v25.1q, v24.1d, v25.1d
+            if (!dep || i < steps - 2)
+                E(0x9E660000u | V_S1 << 5 | (u32)t);
+            E(0x0E601C00u | V_S1 << 16 | V_S0 << 5 | V_S0);  // bic   v24.8b, v24.8b, v25.8b
+        }
+        if (!dep) {
+            logic_reg(1, 0, 0, S2, S1, S3);
+            logic_reg(1, 0, 1, S1, S1, S3);
+            logic_sh(i == steps - 1 ? sf : 1, 1, 0, i == steps - 1 ? rd : S1, S1, S2, 1, 1 << i);
+        }
+    }
+    for (int i = steps - 1; dep && i >= 0; i--) {
+        int t = i < steps - 2 ? kept[i] : S3;
+        if (i >= steps - 2)
+            E(0x9E660000u | (u32)(i == steps - 1 ? V_S0 : V_S1) << 5 | S3);
+        if (i == steps - 1)
+            add_reg(1, 1, 0, S3, XZR, S3, 0);
+        lsr_imm(1, t, t, 1 << i); // from where they go up by 1 << i
+        logic_reg(1, 0, 0, S2, S1, t);
+        logic_reg(1, 0, 1, S1, S1, t);
+        add_reg(i ? 1 : sf, 0, 0, i ? S1 : rd, S1, S2, 1 << i);
+    }
+}
+
 static void emit_bmi(const Insn *in, int live) {
     int sf = in->sz == 8;
     int width = sf ? 64 : 32;
@@ -4643,43 +4837,7 @@ static void emit_bmi(const Insn *in, int live) {
                     break;
                 }
             }
-            if (in->sub == BMI_PEXT) {
-                mov_reg(sf, S1, in->vvvv); // src
-                mov_reg(sf, S2, src);      // mask
-                mov_reg(1, S3, XZR);       // res = 0
-                movimm(S4, 1);             // outbit = 1
-                u32 *skip = tr_cc;
-                cbz(0, 1, S2, 0);
-                u32 *loop = tr_cc;
-                add_reg(1, 1, 0, S5, XZR, S2, 0);
-                logic_reg(1, 0, 0, S5, S2, S5); // lsbit
-                logic_reg(1, 0, 0, S5, S1, S5); // src & lsbit
-                cbz(0, 1, S5, 2);
-                logic_reg(1, 1, 0, S3, S3, S4);
-                lsl_imm(1, S4, S4, 1);
-                add_imm(1, 1, 0, S5, S2, 1);
-                logic_reg(1, 0, 0, S2, S2, S5);
-                cbz(1, 1, S2, (int)(loop - tr_cc));
-                *skip |= ((u32)(tr_cc - skip) & 0x7ffff) << 5;
-                mov_reg(sf, in->reg, S3);
-            } else {
-                mov_reg(sf, S1, in->vvvv); // src
-                mov_reg(sf, S2, src);      // mask
-                mov_reg(1, S3, XZR);       // res = 0
-                u32 *skip = tr_cc;
-                cbz(0, 1, S2, 0);
-                u32 *loop = tr_cc;
-                add_reg(1, 1, 0, S5, XZR, S2, 0);
-                logic_reg(1, 0, 0, S5, S2, S5); // lsbit
-                tbz(0, S1, 0, 2);
-                logic_reg(1, 1, 0, S3, S3, S5);
-                lsr_imm(1, S1, S1, 1);
-                add_imm(1, 1, 0, S5, S2, 1);
-                logic_reg(1, 0, 0, S2, S2, S5);
-                cbz(1, 1, S2, (int)(loop - tr_cc));
-                *skip |= ((u32)(tr_cc - skip) & 0x7ffff) << 5;
-                mov_reg(sf, in->reg, S3);
-            }
+            emit_pext_pdep(sf, in->sub == BMI_PDEP, in->reg, in->vvvv, src);
             break;
         }
     }
@@ -5021,6 +5179,9 @@ void emit_int(const Insn *in, int live) {
             int acc = x86_to_arm_cc[in->cc];
             if (acc < 0) {
                 tr_emit_parity_from_reg(S0, R_PF, in->cc == 11);
+            } else if (in->rm_reg && !in->high_rm && zeros_above(in->rm, 1)) {
+                cset(in->rm, acc);
+                break;
             } else
                 cset(S0, acc);
             if (in->rm_reg)

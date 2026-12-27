@@ -1,6 +1,7 @@
 // Host-side atomics on state shared with the monitor. Swift has no atomics on imported C fields.
 #include <fcntl.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include "engine_abi.h"
@@ -395,6 +396,10 @@ bool engine_ctx_note_write(void *ctx, const unsigned char *page_info, uint64_t g
     return any;
 }
 
+bool engine_mark_lost(const void *ctx) {
+    const EngineCtx *c = ctx;
+    return (c->ahead_slot || c->ahead_slot_next) && __atomic_load_n(&c->ahead_lost, __ATOMIC_ACQUIRE);
+}
 bool engine_ctx_irq_due(void *ctx, uint64_t guest_cnt) {
     EngineCtx *c = ctx;
     if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE))
@@ -437,6 +442,64 @@ bool engine_ctx_take_host_kick(void *ctx) {
             __atomic_load_n(&c->apic_host_auto_eoi[i], __ATOMIC_ACQUIRE))
             return true;
     return false;
+}
+
+// After a call from the monitor that is followed by a look at everything that was left for this vCPU: nothing has to tell it.
+void engine_ctx_drop_host_kick(void *ctx) { __atomic_store_n(&((EngineCtx *)ctx)->host_kick_pending, 0, __ATOMIC_RELAXED); }
+
+// ---- Waking a vCPU ----
+// Somebody has something for a vCPU: a vector, a request to stop, the legacy line, a page whose code has changed. That is written first and engine_ctx_wake asked then. The vCPU
+// says where it goes first (engine_ctx_go here, hlt_poll in the monitor) and looks at what was left for it then. With full barriers in between on both sides one always sees the
+// other. Only a vCPU at work in the VM has to be thrown out: asleep it is woken, waiting in the monitor it sees what comes, and in a call to the host it is going to look, or its
+// run loop asks host_kick_pending before it lets it go on.
+void engine_ctx_go(void *ctx, uint32_t side) {
+    __atomic_store_n(&((EngineCtx *)ctx)->side, side, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+uint32_t engine_ctx_go_from(void *ctx, uint32_t side) { return __atomic_exchange_n(&((EngineCtx *)ctx)->side, side, __ATOMIC_SEQ_CST); }
+
+// What the caller has to do yet: bit 0, engine_sleep_wake; bit 1, hv_vcpus_exit.
+uint32_t engine_ctx_wake(void *ctx) {
+    EngineCtx *c = ctx;
+    uint32_t always = c->wake_ways ? 0 : 2;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&c->hlt_poll, __ATOMIC_RELAXED))
+        return 0;
+    __atomic_store_n(&c->host_kick_pending, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint32_t side = __atomic_load_n(&c->side, __ATOMIC_ACQUIRE);
+    while (side == SIDE_ASLEEP)
+        if (__atomic_compare_exchange_n(&c->side, &side, SIDE_WOKEN, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+            return 1 | always; // one waker for each sleep, so none of its events is left over
+    return side == SIDE_VM ? 2 : always;
+}
+
+// Where a vCPU sleeps: a queue with two events, 1 to wake it and 2 its alarm clock. NOTE_CRITICAL because macOS ends any other timed wait up to a quarter of its length late, to do the
+// work of several timers at once: a processor that sleeps until its next tick in 1 ms was woken after 1.28 ms.
+int engine_sleep_open(void) {
+    int queue = kqueue();
+    struct kevent64_s e;
+    EV_SET64(&e, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, 0, 0, 0);
+    return queue >= 0 && !kevent64(queue, &e, 1, NULL, 0, 0, NULL) ? queue : -1;
+}
+void engine_sleep_wake(int queue) {
+    struct kevent64_s e;
+    EV_SET64(&e, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0, 0, 0);
+    kevent64(queue, &e, 1, NULL, 0, 0, NULL);
+}
+// Until somebody wakes it (true), or mach_absolute_time() has come to `until` (0: no such time). It may also return early, with false. *alarm: whether the clock is set yet.
+bool engine_sleep(int queue, uint64_t until, bool *alarm) {
+    struct kevent64_s e, got;
+    int changes = until || *alarm;
+    if (until)
+        EV_SET64(&e, 2, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_MACHTIME | NOTE_ABSOLUTE | NOTE_CRITICAL, (int64_t)until, 0, 0, 0);
+    else
+        EV_SET64(&e, 2, EVFILT_TIMER, EV_DELETE, 0, 0, 0, 0, 0);
+    *alarm = until != 0;
+    int n = kevent64(queue, &e, changes, &got, 1, 0, NULL);
+    if (n == 1 && got.filter == EVFILT_TIMER)
+        *alarm = false;
+    return n == 1 && got.filter == EVFILT_USER;
 }
 
 // RAM mapped as QEMU's memory-backend-shm does it, for the hybrid test. shm_open is variadic, so Swift can't call it.

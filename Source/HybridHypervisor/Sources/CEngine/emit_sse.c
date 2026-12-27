@@ -29,28 +29,6 @@ static void align16(int r) {
     svc(SVC_GP0);
 }
 
-// Alignments this block has checked already, by address form, kept while the base/index GPRs remain aligned.
-// A later operand whose displacement differs by a multiple of the alignment is aligned too and needs no check of its
-// own. Unrolled vector loops are mostly these, and each check is a branch.
-static AlignEntry aligned_seen[8];
-static int aligned_count;
-static bool tr_neon_touched;
-static u16 tr_ymm_hi_zero_mask;
-static u16 tr_xmm_hi96_zero;
-static u16 tr_xmm_hi64_zero;
-static bool tr_mmx_entered;
-static int tr_mmx_cached_reg = -1;
-static u8 tr_mmx_exp_set_mask;
-static bool tr_mmx_fp_d_flushed;
-static bool tr_mmx_defer_store;
-
-// Intra-block read-cache for SHA-NI sha256rnds2: when valid, v28 holds unpacked
-// [A, B, C, D] and v29 holds unpacked [E, F, G, H] matching architectural XMM pair
-// (tr_sha256_abef = [F, E, B, A], tr_sha256_cdgh = [H, G, D, C]). Architectural
-// destinations are always written eagerly so every x86 boundary remains exact.
-static bool tr_sha256_valid;
-static int tr_sha256_abef = -1;
-static int tr_sha256_cdgh = -1;
 
 // Tier-1 register cache for upper 128 bits of YMM8..YMM15 across straight-line AVX runs and
 // peeled inner loops. Uses {v26..v31} while hot AVX fast paths use only V_S0 (v24) and V_S1 (v25)
@@ -67,12 +45,65 @@ typedef struct {
     bool pinned; // loop-invariant pinned slot in peeled Pass 1 (survives internal joins/branches)
     u32 age;
 } YmmCacheSlot;
-static YmmCacheSlot ymm_cache[YMM_CACHE_SLOTS];
-static u32 ymm_cache_clk;
-static int ymm_dirty_run_cnt;
-static bool ymm_cache_allow_defer = true;
-static u8 ymm_killed_dirty_mask;
-static const YmmInsnHint *ymm_cur_hint;
+// What this file remembers while a block is built.
+typedef struct {
+    // Alignments this block has checked already, by address form, kept while the base/index GPRs remain aligned.
+    // A later operand whose displacement differs by a multiple of the alignment is aligned too and needs no check of its
+    // own. Unrolled vector loops are mostly these, and each check is a branch.
+    AlignEntry aligned_seen[8];
+    int aligned_count;
+    bool tr_neon_touched;
+    u16 tr_ymm_hi_zero_mask;
+    u16 tr_xmm_hi96_zero;
+    u16 tr_xmm_hi64_zero;
+    bool tr_mmx_entered;
+    int tr_mmx_cached_reg;
+    u8 tr_mmx_exp_set_mask;
+    bool tr_mmx_fp_d_flushed;
+    bool tr_mmx_defer_store;
+    // Intra-block read-cache for SHA-NI sha256rnds2: when valid, v28 holds unpacked
+    // [A, B, C, D] and v29 holds unpacked [E, F, G, H] matching architectural XMM pair
+    // (tr_sha256_abef = [F, E, B, A], tr_sha256_cdgh = [H, G, D, C]). Architectural
+    // destinations are always written eagerly so every x86 boundary remains exact.
+    bool tr_sha256_valid;
+    int tr_sha256_abef;
+    int tr_sha256_cdgh;
+    YmmCacheSlot ymm_cache[YMM_CACHE_SLOTS];
+    u32 ymm_cache_clk;
+    int ymm_dirty_run_cnt;
+    bool ymm_cache_allow_defer;
+    u8 ymm_killed_dirty_mask;
+    const YmmInsnHint *ymm_cur_hint;
+} SseState;
+#define SSE_STATE_START {.tr_mmx_cached_reg = -1, .tr_sha256_abef = -1, .tr_sha256_cdgh = -1, .ymm_cache_allow_defer = true}
+#ifdef TR_PER_THREAD
+#define SSE_STATE TR_WORK_AT(SseState, TR_WORK_SSE)
+_Static_assert(TR_WORK_SSE + sizeof(SseState) <= TR_WORK_BUILD, "a file's state must end where the next one's starts");
+void tr_sse_work_init(void) { *SSE_STATE = (SseState)SSE_STATE_START; }
+#else
+static SseState sse_state = SSE_STATE_START;
+#define SSE_STATE (&sse_state)
+#endif
+#define aligned_seen (SSE_STATE->aligned_seen)
+#define aligned_count (SSE_STATE->aligned_count)
+#define tr_neon_touched (SSE_STATE->tr_neon_touched)
+#define tr_ymm_hi_zero_mask (SSE_STATE->tr_ymm_hi_zero_mask)
+#define tr_xmm_hi96_zero (SSE_STATE->tr_xmm_hi96_zero)
+#define tr_xmm_hi64_zero (SSE_STATE->tr_xmm_hi64_zero)
+#define tr_mmx_entered (SSE_STATE->tr_mmx_entered)
+#define tr_mmx_cached_reg (SSE_STATE->tr_mmx_cached_reg)
+#define tr_mmx_exp_set_mask (SSE_STATE->tr_mmx_exp_set_mask)
+#define tr_mmx_fp_d_flushed (SSE_STATE->tr_mmx_fp_d_flushed)
+#define tr_mmx_defer_store (SSE_STATE->tr_mmx_defer_store)
+#define tr_sha256_valid (SSE_STATE->tr_sha256_valid)
+#define tr_sha256_abef (SSE_STATE->tr_sha256_abef)
+#define tr_sha256_cdgh (SSE_STATE->tr_sha256_cdgh)
+#define ymm_cache (SSE_STATE->ymm_cache)
+#define ymm_cache_clk (SSE_STATE->ymm_cache_clk)
+#define ymm_dirty_run_cnt (SSE_STATE->ymm_dirty_run_cnt)
+#define ymm_cache_allow_defer (SSE_STATE->ymm_cache_allow_defer)
+#define ymm_killed_dirty_mask (SSE_STATE->ymm_killed_dirty_mask)
+#define ymm_cur_hint (SSE_STATE->ymm_cur_hint)
 
 void tr_ymm_cache_reset(void) {
     for (int s = 0; s < YMM_CACHE_SLOTS; s++) {
@@ -1114,6 +1145,48 @@ void tr_emit_pmovmskb_exact(int rd, int xmm_src, bool is256) {
     logic_sh(0, 1, 0, rd, S3, S0, 0, 16);
 }
 
+// pmovmskb by itself. Each byte keeps the one bit that is its own, and adding neighbours three times puts the bits together: half the latency of the shifts, for a load that
+// nobody waits for. (Right behind a branch on the same mask that load is waited for, so there the shifts stay.) Known: the bytes are all ones or all zeros already.
+static void emit_byte_bits(int rd, int s, bool known) {
+    if (!known) {
+        RR(0x4E20A800u, V_S0, s); // cmlt v24.16b, s.16b, #0
+        s = V_S0;
+    }
+    RRR(0x4E201C00u, V_S0, s, V_S1); // and v24.16b, s.16b, v25.16b
+    for (int k = 0; k < 3; k++)
+        RRR(0x4E20BC00u, V_S0, V_S0, V_S0); // addp v24.16b
+    E(0x0E023C00u | (u32)V_S0 << 5 | (u32)rd); // umov w_rd, v24.h[0]
+}
+void tr_emit_pmovmskb_alone(int rd, int xmm_src, bool is256, bool known_lo, bool known_hi) {
+    if (tr_no_byte_bits) {
+        tr_emit_pmovmskb_exact(rd, xmm_src, is256);
+        return;
+    }
+    u8 pin = 0;
+    int hi = is256 ? ymm_cache_get(xmm_src, true, false, &pin) : -1;
+    vldst(4, true, V_S1, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, byte_bits)});
+    if (!is256) {
+        emit_byte_bits(rd, xmm_src, known_lo);
+        return;
+    }
+    if (known_lo && known_hi && hi >= 0) { // both halves at once
+        RRR(0x4E201C00u, V_S0, xmm_src, V_S1);
+        RRR(0x4E201C00u, V_S1, hi, V_S1);
+        RRR(0x4E20BC00u, V_S0, V_S0, V_S1); // addp v24.16b, v24.16b, v25.16b
+        RRR(0x4E20BC00u, V_S0, V_S0, V_S0);
+        RRR(0x4E20BC00u, V_S0, V_S0, V_S0);
+        E(0x0E043C00u | (u32)V_S0 << 5 | (u32)rd); // umov w_rd, v24.s[0]
+        return;
+    }
+    emit_byte_bits(S3, xmm_src, known_lo);
+    if (hi < 0) {
+        ymm_hi_ldst(true, V_S0, xmm_src);
+        hi = V_S0;
+    }
+    emit_byte_bits(S0, hi, known_hi);
+    logic_sh(0, 1, 0, rd, S3, S0, 0, 16);
+}
+
 void tr_emit_shrn_pmovmskb_head(int xmm_src, bool is256, bool known_mask) {
     if (!is256) {
         if (known_mask) {
@@ -1605,6 +1678,74 @@ static void emit_pcmpistri_eq_each(int d, int s, int imm, int live) {
     }
 }
 
+// Inline for what string searches nearly always find out: nothing here. strstr and wcsstr ("equal ordered": where in b does a, or as much of it as fits, begin) when no place in b can be it and b doesn't
+// end here, and strrchr ("equal any") with one character that b hasn't got. Whatever else it may be goes the long way, over the branches in slow. ECX is then 16 or 8, CF clear, OF clear, SF set if a
+// ends here, ZF if b does.
+static int emit_pcmpistri_none(int d, int s, int imm, int live, u32 **slow) {
+    bool words = imm & 1, ordered = (imm & 0x0C) == 0x0C;
+    int t[3], n = 0, k = 0;
+    for (int v = V_S0; n < 3; v++)
+        if (v != d && v != s && v != V_MEM)
+            t[n++] = v;
+    u32 size = words ? 1u << 22 : 0, first = words ? 0x20000u : 0x10000u, second = words ? 0x60000u : 0x30000u; // the elements 0 and 1 of a, for dup and umov
+    RR(0x4E000400u | first, t[0], d);                    // dup: a[0]
+    if (ordered) {
+        RR(0x4E000400u | second, t[1], d);               // dup: a[1]
+        RRR(0x6E208C00u | size, t[0], t[0], s);          // cmeq: where b has a[0]
+        RR(0x4E209800u | size, t[2], t[1]);              // cmeq #0: a has only one, so anything may follow
+        RRR(0x6E208C00u | size, t[1], t[1], s);          // cmeq: where b has a[1]
+        RRR(0x4EA01C00u, t[1], t[1], t[2]);              // orr
+        E(0x6F07E7E0u | (u32)t[2]);                      // movi: past b anything may follow
+        RRR(0x6E000000u | (words ? 2u : 1u) << 11, t[1], t[1], t[2]); // ext: for the place before
+        RRR(0x4E201C00u, t[0], t[0], t[1]);              // and
+        RR(0x4E209800u | size, t[1], s);                 // cmeq #0: b's end
+        RRR(0x4EA01C00u, t[0], t[0], t[1]);              // orr
+    } else
+        RRR(0x6E208C00u | size, t[0], t[0], s);
+    RRR(0x6EA0A400u, t[0], t[0], t[0]);                  // umaxp.4s
+    RR(0x0E003C00u | first, S1, d);                      // umov: a[0]
+    umov_d(S0, t[0], 0);
+    if (!ordered)
+        RR(0x0E003C00u | second, S2, d);                 // umov: a[1]
+    slow[k++] = tr_cc;
+    cbz(1, 1, S0, 0);
+    slow[k++] = tr_cc;
+    cbz(0, 0, S1, 0);
+    if (!ordered) {
+        slow[k++] = tr_cc;
+        cbz(1, 0, S2, 0);
+    }
+    movimm(1, words ? 8 : 16);
+    if (ordered && (live & F_N)) {
+        RR(0x4E209800u | size, t[1], d);
+        RRR(0x6EA0A400u, t[1], t[1], t[1]);
+        umov_d(S2, t[1], 0);
+        add_imm(1, 1, 1, XZR, S2, 0);
+        cset(S2, 1);                                     // ne: a ends here
+        movimm(S3, 1u << 29);                            // C is CF inverted
+        logic_sh(1, 1, 0, S3, S3, S2, 0, 31);
+        msr_nzcv(S3);
+    } else if (ordered && (live & F_NZCV)) {
+        add_imm(0, 1, 1, XZR, S1, 0);                    // cmp of something above 0 with 0: N, Z and V clear, C set
+    } else if (live & F_NZCV) {
+        movimm(S3, 1u << 31 | 1u << 29);
+        if (live & F_Z) {
+            RR(0x4E209800u | size, t[1], s);
+            RRR(0x6EA0A400u, t[1], t[1], t[1]);
+            umov_d(S2, t[1], 0);
+            add_imm(1, 1, 1, XZR, S2, 0);
+            cset(S2, 1);
+            logic_sh(1, 1, 0, S3, S3, S2, 0, 30);
+        }
+        msr_nzcv(S3);
+    }
+    if (live & (F_P | F_A)) {
+        movimm(R_PF, 1);
+        mov_reg(1, R_AF, R_PF);
+    }
+    return k;
+}
+
 // Shared 128-bit dot-product helper for DPPS/DPPD and VDPPS/VDPPD using pairwise FADDP.
 static void emit_dp_128(int out, int a, int b, bool dbl, int imm) {
     int n = dbl ? 2 : 4, bytes = dbl ? 8 : 4;
@@ -1745,6 +1886,15 @@ static void emit_sse41(const Insn *in, int live) {
         }
         bool is_e = (opc == 0x60 || opc == 0x61);
         bool is_m = (opc == 0x60 || opc == 0x62);
+        u32 *slow[3], *done = NULL;
+        int ways = 0;
+        if (opc == 0x63 && !(imm & 0x30) && ((imm & 0x0C) == 0 || (imm & 0x0C) == 0x0C) && !tr_no_string_look) {
+            ways = emit_pcmpistri_none(d, s, imm, live, slow);
+            done = tr_cc;
+            E(0x14000000u);
+            for (int i = 0; i < ways; i++)
+                *slow[i] |= ((u32)(tr_cc - slow[i]) & 0x7ffffu) << 5;
+        }
         umov_d(S0, d, 0);
         umov_d(S1, d, 1);
         umov_d(S2, s, 0);
@@ -1761,6 +1911,8 @@ static void emit_sse41(const Insn *in, int live) {
         msr_nzcv(S2);
         mov_reg(1, R_PF, S3);
         mov_reg(1, R_AF, S4);
+        if (done)
+            *done |= (u32)(tr_cc - done) & 0x3ffffffu;
         return;
     }
     if (in->sub == 4) {
@@ -1889,7 +2041,7 @@ static void emit_sse41(const Insn *in, int live) {
             }
             case 0xDF: { // aeskeygenassist: aese does ShiftRows and SubBytes, and the table puts each byte back where the x86 result wants it
                 int s = src_op(in, 4, true);
-                E(0x6E201C00u | V_S0 << 16 | V_S0 << 5 | V_S0);
+                vzero(V_S0);
                 vmov(V_S1, s);
                 RR(0x4E284800u, V_S1, V_S0);
                 movimm(S0, 0x040B0E010B0E0104ULL);
@@ -2003,7 +2155,7 @@ static void emit_sse41(const Insn *in, int live) {
         case 0xDE:
         case 0xDF: { // the x86 forms xor the round key last, the ARM ones first: give ARM a zero key
             bool dec = opc >= 0xDE, last = opc & 1;
-            E(0x6E201C00u | V_S0 << 16 | V_S0 << 5 | V_S0);
+            vzero(V_S0);
             if (d == s) {
                 vmov(V_S1, d);
                 RR(dec ? 0x4E285800u : 0x4E284800u, V_S1, V_S0);
@@ -2210,7 +2362,7 @@ static int try_aes_chain_k(const Insn *list, int start_idx, int count, int k, u3
                    "AES chain scratch pool must stay above pinned YMM upper halves");
 
     // Trigger #NM before touching alignment or guest registers when CR0.TS is set.
-    E(0x6E201C00u | (u32)V_S0 << 16 | (u32)V_S0 << 5 | (u32)V_S0);
+    vzero(V_S0);
     u32 *slow_br = NULL;
     // Free NEON scratch pool is v24..v31 (8 regs, keeping v16..v23 / V_YMM_HI untouched).
     // Chains with <= 8 distinct memory round keys stay entirely in v24..v31; longer chains
@@ -2390,7 +2542,7 @@ static int try_aes_reg_chain_k(const Insn *list, int start_idx, int count, int k
         return 0;
 
     // Zero V_S0 once (also traps #NM if CR0.TS=1 before mutating dst[]).
-    E(0x6E201C00u | (u32)V_S0 << 16 | (u32)V_S0 << 5 | (u32)V_S0);
+    vzero(V_S0);
     for (int j = 0; j < k; j++) {
         RR(chain_dec ? 0x4E285800u : 0x4E284800u, dst[j], V_S0);
         if (!round_last[0])
@@ -2770,12 +2922,12 @@ static void emit_mmx_ssse3(const Insn *in) {
     if (in->sub == 2) {
         int n = (int)(in->imm & 0xff);
         if (n >= 16) {
-            E(0x6E201C00u | A << 16 | A << 5 | A);
+            vzero(A);
         } else if (n == 0) {
             vmov(A, B);
         } else {
             ins_elem(B, 1, A, 0, 8);
-            E(0x6E201C00u | V_S0 << 16 | V_S0 << 5 | V_S0);
+            vzero(V_S0);
             E(0x6E000000u | V_S0 << 16 | (u32)n << 11 | B << 5 | A);
         }
     } else if (opc == 0x00) {
@@ -2905,7 +3057,7 @@ static void emit_sha_ni(const Insn *in) {
         movimm(S0, sha1_k[func]);
         RR(0x4E040C00u, V_S2, S0);          // dup   V_S2.4s, w16
         RRR(0x4EA08400u, V_S1, V_S1, V_S2); // add   V_S1.4s, V_S1.4s, V_S2.4s
-        RRR(0x6E201C00u, V_S2, V_S2, V_S2); // eor   V_S2.16b, V_S2.16b, V_S2.16b (Sn = 0)
+        vzero(V_S2);                       // V_S2 = 0 (Sn = 0)
         u32 sha_op = func == 0 ? 0x5E000000u : func == 2 ? 0x5E002000u : 0x5E001000u; // sha1c / sha1m / sha1p
         RRR(sha_op, V_S0, V_S2, V_S1);
         sha_rev128_32(vd, V_S0);
@@ -2966,7 +3118,7 @@ static void emit_sha_ni(const Insn *in) {
             RR(0x5E282800u, vd, vs);                                                    // sha256su0 vd.4s, vs.4s
             return;
         case 0xCD: // sha256msg2: ARM sha256su1 with zeroed w[t-7] input and vs[127:64] in high 64b
-            RRR(0x6E201C00u, V_S0, V_S0, V_S0);                                         // eor   V_S0.16b, V_S0.16b, V_S0.16b
+            vzero(V_S0);
             RRR(0x4EC07800u, V_S1, V_S0, vs);                                           // zip2  V_S1.2d, V_S0.2d, vs.2d
             RRR(0x5E006000u, vd, V_S0, V_S1);                                           // sha256su1 vd.4s, V_S0.4s, V_S1.4s
             return;
@@ -3294,6 +3446,10 @@ static void emit_sse_body(const Insn *in, int live) {
                 svc(SVC_UD);
                 break;
             }
+            if (opc == 0x57 && in->rm_reg && d == in->rm) {
+                vzero(d);
+                break;
+            }
             int s = src_op(in, 4, true);
             if (opc == 0x54)
                 RRR(0x4E201C00u, d, d, s);
@@ -3599,7 +3755,7 @@ static void emit_sse_body(const Insn *in, int live) {
             if (!in->rm_reg)
                 svc(SVC_UD);
             else
-                emit_pmovmskb(d, in->rm);
+                tr_emit_pmovmskb_alone(d, in->rm, false, tr_byte_masks >> (in->rm & 15) & 1, false);
             break;
         case 0xE4:
         case 0xE5: {
@@ -5057,7 +5213,7 @@ static void emit_vex_body(const Insn *in, int live) {
     // 4) Standalone VPMOVMSKB (cache-preserving)
     if (map == 1 && opc == 0xD7) {
         if (!in->rm_reg || pfx != 0x66 || vvvv != 0) { svc(SVC_UD); return; }
-        tr_emit_pmovmskb_exact(d, in->rm, L);
+        tr_emit_pmovmskb_alone(d, in->rm, L, tr_byte_masks >> (in->rm & 15) & 1, tr_byte_masks >> (16 + (in->rm & 15)) & 1);
         return;
     }
 

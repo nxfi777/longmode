@@ -47,6 +47,10 @@ typedef struct {
     bool flushed; // the code cache was reset to make room: every pointer into it is stale
     int key; // the translation domain of the target: tr_link needs it
     uint64_t unprotected; // nonzero: nothing translated, as this frame must be write-protected first (gpa + 1)
+    uint64_t unguarded; // nonzero: nothing translated, as a change to the mapping of this page wouldn't kill the block yet that runs on into it (va + 1), see tr_guard
+    bool made; // it is a new block
+    bool retry; // tr_translate_outside only: nothing translated, the code cache must be flushed first. The lock is held
+    bool busy; // tr_translate_outside only: nothing translated, as `lock` returned false
 } TrResult;
 
 void tr_init(const TrConfig *config);
@@ -57,11 +61,19 @@ void x86_zydis_register(void);
 #define TR_WALK_PAE      (1U << 1) // CR4.PAE == 1
 #define TR_WALK_PSE      (1U << 2) // CR4.PSE == 1
 #define TR_WALK_NXE      (1U << 3) // EFER.NXE == 1
+// Of a single instruction: it runs under the monitor's eyes. All flags are right after it, it leaves the vCPU's return stack alone, every way out is an svc (SVC_DIRECT, SVC_JCC and
+// SVC_CALL with a literal target, else SVC_STEPPED), and a repeated string instruction does one round.
+#define TR_WALK_STEP     (1U << 4)
 void tr_set_walk_mode(uint32_t flags);
+// Is a block for other vCPUs to find at once (on), so that every page it is made from has to be marked before it's there? The first one is; next is the other one that is, or 0. Also thread-local.
+void tr_guard(bool on, uint64_t next);
 
 // Translates x86 `rip` in the given view. `cr3` and `cpl` describe the view. With `single` the block is exactly one
 // instruction, never registered for lookup: it runs once after a self-modifying write.
 TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single);
+// The same for a caller that does not hold the translator lock, so that several can build blocks at once. `lock` takes it, for `who`, for the time it takes to
+// publish the block, and may return false to give up. Unless the result is `busy` the lock is held on return, for tr_link and tr_hash_insert.
+TrResult tr_translate_outside(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single, bool (*lock)(void *who), void *who);
 
 // Patches an exit stub: site is the guest VA reported in the request, kind the svc number, arm the linked target,
 // and target the expected guest RIP of the target block (defense-in-depth against stale/mismatched targets).
@@ -129,6 +141,9 @@ typedef struct {
     // Exact matches versus the preceding retained observation: index (different_key * 2 + different_pfn).
     uint64_t compile_inputs_exact_joint[4];
     uint64_t page_rep_enabled; // configuration state, global and repeated; not a counter or per-vCPU value
+    uint64_t ret_entries; // return points inside a block entered as a block
+    uint64_t outside, outside_again; // blocks built without the translator lock; those of them that had to be built again with it
+    uint64_t publish_ns; // the time the lock was held for the former
 } TrStats;
 TrStats tr_stats(void);
 void tr_set_timing(bool on);

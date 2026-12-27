@@ -102,7 +102,7 @@ final class TranslationLock: @unchecked Sendable {
 
     // 10 µs (from public PR #59's measurements): most contended waits end
     // sooner, and waking a waiter that sleeps costs 10 to 20 µs.
-    private static let spinTicks: UInt64 = {
+    static let spinTicks: UInt64 = {
         var timebase = mach_timebase_info_data_t()
         mach_timebase_info(&timebase)
         return 10_000 * UInt64(timebase.denom) / UInt64(timebase.numer)

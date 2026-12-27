@@ -125,8 +125,8 @@ public final class Engine {
     private var vtimerExits = 0
     private var irqLine = false
     private var lastIrqAckGen: UInt64 = 0
-    private let hltCond = NSCondition()
-    private var hltWoken = false
+    private let bed = engine_sleep_open() // where this vCPU sleeps in HLT
+    private var alarmSet = false
     private let apicLock = NSLock()
     private var apicActive = false
     private var vtimerOffset: UInt64 = 0
@@ -282,14 +282,14 @@ public final class Engine {
         config.no_bulk_rep = options.hybrid && environment["LC_HVDBT_NO_BULK"] == "1"
         // A host with little RAM beside the guest's (an 8 GB Mac running a 4 GB guest) can't hold the engine's
         // caches too: they push guest RAM into the host's compressor and swap, and a busy guest then spends its
-        // time waiting on decompressions. Keep no copies of dead blocks' code bytes and shrink the code cache.
+        // time waiting on decompressions. Shrink the code cache.
         let tight: Bool
         if let forced = environment["LC_HVDBT_TIGHT"] {
             tight = forced == "1"
         } else {
             tight = ProcessInfo.processInfo.physicalMemory < options.ramBytes * 2 + (4 << 30)
         }
-        config.no_reuse = environment["LC_HVDBT_NO_REUSE"].map { $0 == "1" } ?? tight
+        config.no_reuse = environment["LC_HVDBT_NO_REUSE"] == "1"
         config.profile_invalidations = environment["LC_HVDBT_PROFILE_INVALIDATION"] == "1"
         // Track which views actually contain a shared block's lookup. The
         // translator retains its full scan if allocation/tracking is uncertain.
@@ -441,7 +441,11 @@ public final class Engine {
         var off: UInt64 = 0
         while off < kPrivSize {
             var attrs: UInt64
+            var at = off
             switch off {
+            case kOffHashEl1..<(kOffHashEl1 + kHashTotalBytes):  // the views' tables, EL0 ro at kOffHash
+                attrs = apEL1RW | uxn | pxn
+                at = off - kOffHashEl1 + kOffHash
             case kOffMonText..<kOffMonData: attrs = apEL1RO | uxn  // monitor text: EL1 execute
             case kOffCC..<(kOffCC + kCC0Size), kOffCC2..<(kOffCC2 + kCCSize): attrs = apEL1RW | pxn  // stubs, islands and code: EL0 execute-only
             case kOffCtx..<kOffCtxEnd, kOffL1Cache..<(kOffL1Cache + kL1CacheTotalBytes): attrs = apRW | uxn | pxn
@@ -452,7 +456,7 @@ public final class Engine {
             if allStubOffsets.contains(where: { off >= $0 && off < $0 + kStubsBytes }) {
                 attrs = apRO | pxn
             }
-            block2M(off).pointee = ipa(off) | block | attrs
+            block2M(off).pointee = ipa(at) | block | attrs
             off += 2 << 20
         }
         // Return stacks grow down: each slot is an unmapped guard, then the writable part.
@@ -494,6 +498,7 @@ public final class Engine {
     private var bootTTBR: UInt64 = 0
 
     private func setUpVCPU() throws {
+        guard bed >= 0 else { throw EngineError.stop("no kqueue for vCPU \(cpuIndex) to sleep in") }
         try hvCheck("hv_vcpu_create") { hv_vcpu_create(&vcpu, &vcpuExit, nil) }
         func sys(_ reg: hv_sys_reg_t, _ value: UInt64) throws {
             try hvCheck("set sys reg") { hv_vcpu_set_sys_reg(vcpu, reg, value) }
@@ -536,6 +541,15 @@ public final class Engine {
         ctx.pointee.profile_shift_helpers = environment["LC_HVDBT_PROFILE_SHIFT_HELPERS"] == "1" ? 1 : 0
         if environment["VIM_HYBRID_HELPER_CENSUS"] == "1" { ctx.pointee.profile_shift_helpers = 1 }
         ctx.pointee.profile_x87_helpers = environment["VIM_HYBRID_HELPER_CENSUS"] == "1" ? 1 : 0
+        ctx.pointee.pt_fill_free = environment["VAG_PT_FILL_FREE"] != "0" ? 1 : 0
+        ctx.pointee.pt_age_keep = environment["VAG_PT_AGE_KEEP"] != "0" ? 1 : 0
+        ctx.pointee.pt_store_fill = environment["VAG_PT_STORE_FILL"] != "0" ? 1 : 0
+        ctx.pointee.pt_free_anywhere = environment["VAG_PT_FREE_ANYWHERE"] == "1" ? 1 : 0
+        ctx.pointee.resume_on = UInt32(environment["VAG_RESUME"] ?? "3") ?? 3
+        ctx.pointee.mon_fast = UInt32(environment["VAG_MON_FAST"] ?? "127") ?? 127
+        ctx.pointee.debug_regs = environment["VAG_DEBUG_REGS"] != "0" ? 1 : 0
+        ctx.pointee.wake_ways = options.hybrid && environment["VAG_WAKE"] != "0" ? 1 : 0
+        ctx.pointee.side = UInt32(SIDE_HOST)
         ctx.pointee.pte_same64 = (options.hybrid ? (environment["LC_HVDBT_PTE_SAME64"] != "0") : (environment["LC_HVDBT_PTE_SAME64"] == "1")) ? 1 : 0
         // hugepages_disabled bitmask:
         //   bit 0 (1): disable 2 MiB L2 Block
@@ -569,6 +583,7 @@ public final class Engine {
         ctx.pointee.cr4 = (!options.hybrid && !options.kernelModel && options.tzcntLzcnt) ? 0x50620 : 0x620
         ctx.pointee.xcr0 = (!options.hybrid && !options.kernelModel && options.tzcntLzcnt) ? 7 : 0
         ctx.pointee.avx_cap = options.tzcntLzcnt ? 1 : 0
+        ctx.pointee.byte_bits = (UInt64(BYTE_BITS), UInt64(BYTE_BITS))
         ctx.pointee.efer = 0xD01
         ctx.pointee.dr.6 = 0xFFFF_0FF0
         ctx.pointee.dr.7 = 0x400
@@ -653,15 +668,34 @@ public final class Engine {
     var translatorWaitTicks: UInt64 = 0
     var invalidations: UInt64 = 0, invalidationWaitTicks: UInt64 = 0, invalidationTicks: UInt64 = 0 // HC_VIEW_INVALIDATE_VA, for the tally
     var translatorBusyReplies: UInt64 = 0
-    /// Waits for the translator like lockTranslator, but gives up, returning false, once this vCPU has an interrupt
-    /// due: QEMU's line, a posted vector, or the APIC timer. Blocks on the lock's condvar so `unlock()` wakes it
-    /// immediately while periodic wakeups still let pending interrupts preempt long contention bursts.
-    private func lockTranslatorUnlessInterrupt() -> Bool {
+    /// For the tally: translation requests by who asked (jump, branch, call, lookup, other) and what came of them, see requestNames.
+    var requests = [UInt64](repeating: 0, count: 5 * 8)
+    static let requestNames = ["made private", "made pfn", "made shared", "had private", "had pfn", "had shared", "come back", "fault or frame"]
+    private func countRequest(_ kind: Int32, _ outcome: Int) {
+        let who = kind == SVC_DIRECT ? 0 : kind == SVC_JCC ? 1 : kind == SVC_CALL ? 2 : kind == SVC_LOOKUP_MISS ? 3 : 4
+        requests[who * 8 + outcome] &+= 1
+    }
+    /// For tr_translate_outside, which has built a block and wants to publish it, or to look for one: neither takes as long as the build did. So an interrupt that
+    /// is due lets this vCPU go only after 50 µs of waiting, as the block would have to be built again after it.
+    // Not if the mark of the block's page has gone by now: whoever took it away has killed what was there, and wouldn't know of this one. With the lock held and the mark still there, it does.
+    private func lockToPublish() -> Bool {
+        guard waitToPublish() else { return false }
+        guard engine_mark_lost(ctx) else { return true }
+        translatorLock.unlock()
+        return false
+    }
+
+    private func waitToPublish() -> Bool {
         if translatorLock.tryLock() { return true }
         let start = mach_absolute_time()
         defer { translatorWaits &+= 1; translatorWaitTicks &+= mach_absolute_time() &- start }
+        guard ctx.pointee.req_a.4 & 2 != 0 else {
+            translatorLock.lock()
+            return true
+        }
         return translatorLock.lockUnless(timeoutNanos: 100_000) {
-            engine_ctx_irq_due(ctx, mach_absolute_time() &- vtimerOffset)
+            let now = mach_absolute_time()
+            return now &- start > TranslationLock.spinTicks &* 5 && engine_ctx_irq_due(ctx, now &- vtimerOffset)
         }
     }
 
@@ -677,15 +711,20 @@ public final class Engine {
         let counted = severalVCPUs
         if counted { gate.enter() }
         defer { if counted { gate.leave() } }
+        let cheapWakes = ctx.pointee.wake_ways != 0
+        var looksItself = false
         while true {
             // The hypervisor forgets a pending interrupt at each exit, so the line is held here until the monitor takes it.
-            // Also catch any vector posted into apic_host_irr or boundary stop requested while this vCPU was outside hv_vcpu_run
-            // (hv_vcpus_exit does not latch across a subsequent hv_vcpu_run entry).
-            if engine_ctx_take_host_kick(ctx) { irqLine = true }
+            // From here on, whoever has something for this vCPU throws it out of the VM. What was left for it while it was outside: after a call the monitor looks
+            // for itself before x86 code goes on, and after a kick or the timer it is told by an interrupt.
+            engine_ctx_go(ctx, UInt32(SIDE_VM))
+            if looksItself { engine_ctx_drop_host_kick(ctx) } else if engine_ctx_take_host_kick(ctx) { irqLine = true }
+            looksItself = false
             if irqLine { hv_vcpu_set_pending_interrupt(vcpu, HV_INTERRUPT_TYPE_IRQ, true) }
             inVCPURun = true
             let entered = mach_absolute_time()
             let r = hv_vcpu_run(vcpu)
+            engine_ctx_go(ctx, UInt32(SIDE_HOST))
             let left = mach_absolute_time()
             ticksInVCPU &+= left &- entered
             inVCPURun = false
@@ -734,6 +773,9 @@ public final class Engine {
                                   detail0: observed.1, detail1: observed.2, view: observed.3, cpl: observed.4)
                 }
                 if let outcome { return outcome }
+                // Every way out of the monitor looks at what was left for this vCPU (exit_check), so after a call nothing has to tell it. But HC_CODE_FETCH_RETRY goes straight back
+                // to x86 code, and HC_IRQ is made by that look itself: what comes during it would wait for the next event of any kind, and for a vCPU that only computes that can be long.
+                looksItself = cheapWakes && Int(code) != Int(HC_CODE_FETCH_RETRY) && Int(code) != Int(HC_IRQ)
             case HV_EXIT_REASON_CANCELED:
                 if watchdogFired {
                     var pc: UInt64 = 0
@@ -839,6 +881,13 @@ public final class Engine {
             + "steps \(ctx.pointee.stat_steps) irqs \(ctx.pointee.stat_irq) view-evictions \(ctx.pointee.stat_view_evictions) unshadowed \(ctx.pointee.stat_pt_unshadow) pool-reclaims \(ctx.pointee.stat_pool_reclaim)"
         if t.insns > 0 { line += String(format: " words/insn %.2f", Double(t.words) / Double(t.insns)) }
         line += "\nlookup tails (global translator, not per-vCPU): calls \(t.call_tails) jumps \(t.jump_tails)"
+        line += "\nback to the middle of a block (this vCPU): noted \(ctx.pointee.stat_resume_noted) returned \(ctx.pointee.stat_resumed) of \(ctx.pointee.stat_iret)"
+        line += "\npage tables (this vCPU): filled at the store \(ctx.pointee.stat_pt_store_fills) accessed bits kept \(ctx.pointee.stat_pt_age_kept)"
+        let taken = ctx.pointee.stat_mon_locks, less = ctx.pointee.stat_mon_less, no = ctx.pointee.stat_unlinked
+        line += "\nmonitor lock (this vCPU): taken: other \(taken.0) view switch \(taken.1) before translating \(taken.2) after \(taken.3) fault \(taken.4) table store \(taken.5); "
+            + "not needed: fill \(less.0) link \(less.1) end of a translation \(less.2) marked entry \(less.3); "
+            + "links \(ctx.pointee.stat_links_here), not made: \(no.0) \(no.1) \(no.2) \(no.3) \(no.4) \(no.5)"
+        line += "\nprograms (this vCPU): started \(ctx.pointee.stat_view_programs), with the number of their last run \(ctx.pointee.stat_view_again); blocks brought back (all vCPUs) \(t.reused)"
         if t.invalidation_membership_enabled != 0 {
             line += "\nmembership (global translator, not per-vCPU): enabled \(t.invalidation_membership_enabled) reliable \(t.invalidation_membership_reliable) bytes \(t.invalidation_membership_bytes) "
                 + "inserts \(t.invalidation_membership_inserts) visits \(t.invalidation_membership_view_visits) stales \(t.invalidation_membership_stale_visits) removals \(t.invalidation_membership_removals) "
@@ -862,28 +911,11 @@ public final class Engine {
     private func hostCall(_ code: Int) throws -> RunOutcome? {
         let c = ctx
         // The translator's tables are one set for the VM. Taken here, in the slow path of a host exit that costs far more.
-        let translating = code == Int(HC_TRANSLATE) || code == Int(HC_SMC) || code == Int(HC_VIEW_INVALIDATE_VA) || code == Int(HC_VIEW_INVALIDATE_BATCH) || code == Int(HC_VIEW_FORGET) || code == Int(HC_VIEW_DROP) || code == Int(HC_CALL_TAIL)
+        // Except for building a block, which several vCPUs do at once: see tr_translate_outside.
+        let outside = code == Int(HC_TRANSLATE) && severalVCPUs
+        var translating = !outside && (code == Int(HC_TRANSLATE) || code == Int(HC_SMC) || code == Int(HC_VIEW_INVALIDATE_VA) || code == Int(HC_VIEW_INVALIDATE_BATCH) || code == Int(HC_VIEW_FORGET) || code == Int(HC_VIEW_DROP) || code == Int(HC_CALL_TAIL))
         var cacheWasReset = false
-        if code == Int(HC_TRANSLATE) && severalVCPUs {
-            // While another vCPU translates, an interrupt for this one would wait too, and the guest sees a CPU stuck:
-            // a launch's burst of cold code froze whole guests for 100 ms. Where the monitor can take it at rip instead,
-            // say so; the instruction asks again after the handler.
-            if c.pointee.req_a.4 & 2 != 0 {
-                if !lockTranslatorUnlessInterrupt() {
-                    c.pointee.req_r = (0, 0, 0, UInt64(TR_BUSY))
-                    translatorBusyReplies &+= 1
-                    return nil
-                }
-            } else {
-                lockTranslator()
-            }
-            while tr_needs_flush() {
-                translatorLock.unlock()
-                resetCodeCacheWithOthersOut()
-                cacheWasReset = true
-                lockTranslator()
-            }
-        } else if translating {
+        if translating {
             let start = (code == Int(HC_VIEW_INVALIDATE_VA) || code == Int(HC_VIEW_INVALIDATE_BATCH)) ? mach_absolute_time() : 0
             lockTranslator()
             if start != 0 { invalidationWaitTicks &+= mach_absolute_time() &- start }
@@ -895,19 +927,53 @@ public final class Engine {
             let rip = c.pointee.req_a.1
             let site = c.pointee.req_a.2
             let kind = Int32(c.pointee.req_a.3)
-            let coldBefore = tally != nil ? tr_stats().blocks : 0
             let hasAVX = options.tzcntLzcnt && ((c.pointee.cr4 & (1 << 18)) != 0) && ((c.pointee.xcr0 & 6) == 6)
             var walkMode: UInt32 = 0
             if (c.pointee.efer & (1 << 10)) == 0 { walkMode |= UInt32(TR_WALK_LEGACY32) }
             if (c.pointee.cr4 & (1 << 5)) != 0 { walkMode |= UInt32(TR_WALK_PAE) }
             if (c.pointee.cr4 & (1 << 4)) != 0 { walkMode |= UInt32(TR_WALK_PSE) }
             if (c.pointee.efer & (1 << 11)) != 0 { walkMode |= UInt32(TR_WALK_NXE) }
+            if c.pointee.req_a.4 & 4 != 0 { walkMode |= UInt32(TR_WALK_STEP) }
             tr_set_walk_mode(walkMode)
-            let result = tr_translate(view, c.pointee.req_a.5, Int32(c.pointee.cpl), c.pointee.compat != 0, hasAVX, rip, c.pointee.req_a.4 & 1 != 0)
-            if let tally, c.pointee.cpl == 3, (c.pointee.efer & (1 << 10)) != 0, tr_stats().blocks != coldBefore { tally.coldUserBlock(rip: rip, cr3: c.pointee.req_a.5) }
+            let cr3 = c.pointee.req_a.5, cpl = Int32(c.pointee.cpl), compat = c.pointee.compat != 0, single = c.pointee.req_a.4 & 1 != 0
+            tr_guard(severalVCPUs && !single, c.pointee.ahead_next)
+            var result: TrResult
+            if outside {
+                repeat {
+                    result = tr_translate_outside(view, cr3, cpl, compat, hasAVX, rip, single, { Unmanaged<Engine>.fromOpaque($0!).takeUnretainedValue().lockToPublish() }, Unmanaged.passUnretained(self).toOpaque())
+                    if result.busy, engine_mark_lost(c) {
+                        c.pointee.req_r = (0, 0, 0, UInt64(TR_UNMARKED))
+                        countRequest(kind, 6)
+                        return nil
+                    }
+                    if result.busy {
+                        // While other vCPUs translate, an interrupt for this one would wait too, and the guest sees a CPU stuck:
+                        // a launch's burst of cold code froze whole guests for 100 ms. Where the monitor can take it at rip instead,
+                        // say so; the instruction asks again after the handler.
+                        c.pointee.req_r = (0, 0, 0, UInt64(TR_BUSY))
+                        translatorBusyReplies &+= 1
+                        countRequest(kind, 6)
+                        return nil
+                    }
+                    if result.retry {
+                        translatorLock.unlock()
+                        resetCodeCacheWithOthersOut()
+                        cacheWasReset = true
+                    }
+                } while result.retry
+                translating = true // the lock is held now
+            } else {
+                result = tr_translate(view, cr3, cpl, compat, hasAVX, rip, single)
+            }
+            if let tally, cpl == 3, (c.pointee.efer & (1 << 10)) != 0, result.made { tally.coldUserBlock(rip: rip, cr3: cr3) }
+            countRequest(kind, result.fetch_fault_va != 0 || result.unprotected != 0 || result.unguarded != 0 ? 7 : (result.made ? 0 : 3) + (UInt32(bitPattern: result.key) & 0xE0000000 == 0x60000000 ? 1 : UInt32(bitPattern: result.key) & 0xC0000000 != 0 ? 2 : 0))
             if result.fetch_fault_va != 0 {
                 c.pointee.req_r.0 = 0
                 c.pointee.req_r.1 = result.fetch_fault_va + 1
+                return nil
+            }
+            if result.unguarded != 0 {
+                c.pointee.req_r = (0, 0, result.unguarded, UInt64(TR_UNMARKED))
                 return nil
             }
             if result.unprotected != 0 {
@@ -1018,41 +1084,7 @@ public final class Engine {
             c.pointee.req_r = (UInt64(v.0), UInt64(v.1), UInt64(v.2), UInt64(v.3))
         case Int(HC_HLT):
             if options.hybrid && c.pointee.apic_enabled != 0 {
-                // In-engine HLT sleep with zero BQL, zero TCG fallback, and microsecond wakeup on MSI, IPI, timer, or boundary stop.
-                let deadlineCnt = c.pointee.req_a.1
-                var qosCapNanos = machine?.qosSample(hltEnter: true, hltExit: false) ?? 0
-                let asleep = severalVCPUs
-                if asleep { gate.leave() }
-                hltCond.lock()
-                while !hltWoken && !engine_ctx_stop_requested(c) {
-                    let now = mach_absolute_time() &- vtimerOffset
-                    if engine_ctx_irq_due(c, now) { break }
-                    var waitNanos: UInt64 = 0
-                    var hasDeadline = false
-                    if deadlineCnt != 0 {
-                        if now >= deadlineCnt { break }
-                        let deltaTicks = min(deadlineCnt &- now, 24_000_000 * 60)
-                        waitNanos = deltaTicks * 125 / 3
-                        hasDeadline = true
-                    }
-                    if qosCapNanos != 0 && (!hasDeadline || qosCapNanos < waitNanos) {
-                        let timedOut = !hltCond.wait(until: Date(timeIntervalSinceNow: Double(qosCapNanos) / 1e9))
-                        if timedOut {
-                            hltCond.unlock()
-                            qosCapNanos = machine?.qosSample(hltEnter: true, hltExit: false) ?? 0
-                            hltCond.lock()
-                            continue
-                        }
-                    } else if hasDeadline {
-                        if !hltCond.wait(until: Date(timeIntervalSinceNow: Double(waitNanos) / 1e9)) { break }
-                    } else {
-                        hltCond.wait()
-                    }
-                }
-                hltWoken = false
-                hltCond.unlock()
-                if asleep { gate.enter() }
-                _ = machine?.qosSample(hltEnter: false, hltExit: true)
+                sleepUntilWoken(deadline: c.pointee.req_a.1)
                 c.pointee.req_r.0 = ~0
                 c.pointee.req_r.1 = 0
                 return nil
@@ -1483,15 +1515,36 @@ public final class Engine {
         return true
     }
 
-    /// Any thread: wakes a halted vCPU and forces a VM exit if running.
+    /// Any thread that has written something for this vCPU (a vector, a request to stop, the legacy line): sees to it that the vCPU looks at it soon.
     public func apicWake() {
-        engine_ctx_set_host_kick(ctx)
-        hltCond.lock()
-        hltWoken = true
-        hltCond.signal()
-        hltCond.unlock()
-        var v = vcpu
-        hv_vcpus_exit(&v, 1)
+        let ways = engine_ctx_wake(ctx)
+        if ways & 1 != 0 { engine_sleep_wake(bed) }
+        if ways & 2 != 0 {
+            var v = vcpu
+            hv_vcpus_exit(&v, 1)
+        }
+    }
+
+    /// HLT: until somebody wakes this vCPU, or its next timer is due (in the guest's counter, 0 if there is none). QEMU's global lock isn't needed for any of it.
+    private func sleepUntilWoken(deadline: UInt64) {
+        var cap = machine?.qosSample(hltEnter: true, hltExit: false) ?? 0 // 0, or how many nanoseconds until its class is looked at again
+        let counted = severalVCPUs
+        if counted { gate.leave() }
+        engine_ctx_go(ctx, UInt32(SIDE_ASLEEP))
+        var woken = false
+        while !woken && !engine_ctx_stop_requested(ctx) {
+            let now = mach_absolute_time() &- vtimerOffset
+            if engine_ctx_irq_due(ctx, now) || (deadline != 0 && now >= deadline) { break }
+            var until = deadline == 0 ? 0 : now &+ min(deadline &- now, 24_000_000 * 60)
+            if cap != 0 && (until == 0 || (until &- now) * 125 / 3 > cap) { until = now &+ cap * 3 / 125 }
+            woken = engine_sleep(bed, until == 0 ? 0 : until &+ vtimerOffset, &alarmSet)
+            if !woken && until != deadline { cap = machine?.qosSample(hltEnter: true, hltExit: false) ?? 0 }
+        }
+        if engine_ctx_go_from(ctx, UInt32(SIDE_HOST)) == UInt32(SIDE_WOKEN) {
+            while !woken { woken = engine_sleep(bed, 0, &alarmSet) } // the waker has only just decided to: take his event along
+        }
+        if counted { gate.enter() }
+        _ = machine?.qosSample(hltEnter: false, hltExit: true)
     }
 
     /// Any thread: forces a VM exit, after which the run loop asks the machine about pending interrupts.

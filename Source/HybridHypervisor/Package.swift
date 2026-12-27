@@ -22,8 +22,15 @@ let package = Package(
                 .define("ZYDIS_DISABLE_AVX512"),
                 .define("ZYDIS_DISABLE_KNC"),
                 .define("ZYDIS_DISABLE_SEGMENT"),
+                // Several vCPUs build blocks at once, each with its own state, which x28 points to: see tr_work.h.
+                .define("TR_PER_THREAD"),
                 .unsafeFlags([
-                    "-march=armv8.5-a+crc", "-target", "arm64-apple-macosx11.0"
+                    "-march=armv8.5-a+crc", "-target", "arm64-apple-macosx11.0", "-ffixed-x28",
+                    // How often each part of the translator ran for a recorded Windows (boot and program starts):
+                    // the compiler lays the code out by it. What doesn't fit the source any more is left out.
+                    "-fprofile-instr-use=" + Context.packageDirectory + "/translator.profdata",
+                    "-mllvm", "-static-func-full-module-prefix=false",
+                    "-Wno-profile-instr-out-of-date", "-Wno-profile-instr-unprofiled", "-Wno-backend-plugin",
                 ]),
             ]
         ),

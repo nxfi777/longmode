@@ -219,7 +219,7 @@ final class HybridHarness {
         HybridHarness.current = self
         ram = engine_test_shared_ram(total)
         var config = EngineConfig(
-            ram_bytes: total, ram_host: ram, kernel_model: true, precise_flags: true, tso: true, tzcnt_lzcnt: false,
+            ram_bytes: total, ram_host: ram, kernel_model: true, precise_flags: ProcessInfo.processInfo.environment["ENGINE_FAST_FLAGS"] == nil, tso: true, tzcnt_lzcnt: false,
             ram_below_4g: below, hybrid: true, x87_mode: 0)
         var ops = EngineMachineOps(
             opaque: nil,

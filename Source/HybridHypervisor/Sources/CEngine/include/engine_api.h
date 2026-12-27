@@ -291,11 +291,19 @@ void engine_spin_hint(void);
 bool engine_ctx_note_write(void *ctx, const unsigned char *page_info, uint64_t gpa, uint64_t bytes);
 // True if this vCPU has an interrupt due: QEMU's line, a posted APIC vector, or an expired APIC timer deadline.
 bool engine_ctx_irq_due(void *ctx, uint64_t guest_cnt);
+bool engine_mark_lost(const void *ctx); // the mark that the requested block would go by has gone since the monitor set it
 // True if the host posted a vector into apic_host_irr/apic_host_level.
 bool engine_ctx_has_host_kick(void *ctx);
 // Edge-latched kick flag so apicWake()/requestBoundary() arriving while outside hv_vcpu_run is never dropped and never loops during step_on().
 void engine_ctx_set_host_kick(void *ctx);
 bool engine_ctx_take_host_kick(void *ctx);
+void engine_ctx_drop_host_kick(void *ctx);
+void engine_ctx_go(void *ctx, uint32_t side);
+uint32_t engine_ctx_go_from(void *ctx, uint32_t side);
+uint32_t engine_ctx_wake(void *ctx);
+int engine_sleep_open(void);
+void engine_sleep_wake(int queue);
+bool engine_sleep(int queue, uint64_t until, bool *alarm);
 void *engine_test_shared_ram(uint64_t bytes);
 
 #ifdef __cplusplus

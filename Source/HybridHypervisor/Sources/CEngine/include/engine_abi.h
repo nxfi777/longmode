@@ -40,6 +40,7 @@
 #define STUBS_BYTES (4ULL << 20) // 4 KB stubs + ~4 MB far-branch islands at the midpoint of each code cache bank
 // HC_TRANSLATE's reply when another vCPU holds the translator and an interrupt is due here: nothing translated.
 #define TR_BUSY 0xB05B05ULL
+#define TR_UNMARKED 0x0FF0FFULL // or in its place: the mark of its page has gone, so the block wouldn't have been taken away with it. Or req_r[2] is the page + 1 that it needs one for, too
 #define OFF_CTX (6ULL << 20) // EL0 rw: one EngineCtx per vCPU, CTX_SLOT apart. x18 holds this vCPU's
 #define MAX_VCPUS 64
 #define CTX_SLOT (64ULL << 10)
@@ -52,7 +53,10 @@
 // Exact per-frame DMA/TCG write overflow bitmaps (128..146 MB, lazily paged; 16 MB L0 = 1 bit/frame up to 512 GB, 256 KB L1 = 1 bit/64 L0 words).
 #define OFF_NOTE_BITMAP (128ULL << 20)
 #define OFF_NOTE_L1 (144ULL << 20)
+// OFF_HASH again, writable for the monitor: a stage 1 entry can't let EL1 write what EL0 may only read (256..1280 MB). See view-hash.h.
+#define OFF_HASH_EL1 (256ULL << 20)
 #define HASH_ENTRIES (1ULL << 17)
+#define HASH_FULL (HASH_ENTRIES / 4 * 3) // slots in use before a table is started again
 #define HASH_BYTES (HASH_ENTRIES * 16)
 // The region where XNU nests its shared libraries (dyld shared cache), whatever process maps it.
 // Snow Leopard..Sierra slide up into 0x7FFFC0000000..0x7FFFFEFFFFFF (2 MB L1 page tables);
@@ -146,18 +150,27 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define FLAG_DEOPT_BYTES (32ULL << 20)
 #define OFF_FLAG_DEOPT2 (7136ULL << 20)
 #define FLAG_DEOPT_BYTES_1 (16ULL << 20)
+// Which views' tables hold a Part 0 block: a bit per view, set before the entry goes in and taken by whoever kills the block (7168..7296 MB, host/EL1 rw, lazily paged).
+#define OFF_HASH_VIEWS (7168ULL << 20)
+// Per view, a ViewHashState (view-hash.h): 7296 MB, host/EL1 rw.
+#define OFF_HASH_STATE (7296ULL << 20)
+// Where to look for the block a word of the code cache belongs to: a row number per KB of it, see block-at.h (7298..7301 MB, host/EL1 rw, lazily paged)
+#define OFF_BLOCK_AT (7298ULL << 20)
+#define BLOCK_AT_SHIFT 8 // words
+#define BLOCK_AT_BYTES (((OFF_CC2 + CC_SIZE - OFF_CC) / 4 >> BLOCK_AT_SHIFT) * 4)
 
 typedef struct {
     uint64_t rip; // 0 empty, 1 tombstone, else guest rip (atomic release/acquire)
     uint64_t arm; // target ARM VA in Part 0 code cache
     uint64_t key; // shared domain key
-    uint64_t seq; // 64-bit seqlock: even = quiescent, odd = writer mutating slot
+    uint64_t seq; // seqlock in the low half: even = quiescent, odd = writer mutating slot. The high half is arm's index in the block table
 } SharedHashEntry;
 
 // RAM alias, EL1 only: x86 GPA + RAM_ALIAS_VA reaches guest RAM for the monitor's walker.
 #define RAM_ALIAS_VA 0xF10000000000ULL
 
 // Stubs at fixed offsets from OFF_STUBS, as laid out in Monitor/vectors.s.
+#define STUB_OFF_RET_MISS 0x80ULL // behind _stub_lookup, at 0
 #define STUB_OFF_REP_MOVS 0x200ULL
 #define STUB_OFF_REP_MOVS_HEAD 0x240ULL
 #define STUB_OFF_REP_STOS 0x280ULL
@@ -169,6 +182,7 @@ typedef struct {
 #define STUB_OFF_REP_PAGE_STOS 0x380ULL
 #define STUB_OFF_REP_PAGE_STOS_HEAD 0x3C0ULL
 #define STUB_OFF_REP_PAGE_END 0x400ULL
+#define STUB_OFF_LOOKUP_SHARED 0x400ULL
 // Per-vCPU L1 lookup stubs (placed after _stub_lookup_shared 0x400..~0x5B0, before X87 stubs at 0x1000).
 #define STUB_OFF_LOOKUP_L1      0x700ULL
 #define STUB_OFF_LOOKUP_L1_FAST 0x800ULL
@@ -235,6 +249,8 @@ static inline uint64_t engine_off_rstacks(uint32_t cpu) { return OFF_RSTACKS + (
 #define PI_PT 2 // a shadow page tracks this frame as a guest page table
 #define PI_RAM 4 // RAM, as opposed to a device hole
 #define PI_DIRECT 8 // device memory mapped straight into the VM: shadows may point at it, and nothing else about RAM holds
+
+#define CODE_STOPS 32 // addresses with a breakpoint on code, see code_stop_at in EngineCtx: four for each of eight vCPUs
 
 // svc immediates from translated code and stubs. Translator requests come first, then x86 events and helpers.
 enum {
@@ -311,6 +327,8 @@ enum {
     SVC_LAR = 78, // x16 selector -> x16 access rights, x17 valid(ZF)
     SVC_MOV_DR_READ = 79, // x16 dr number (0..7), result in x16
     SVC_MOV_DR_WRITE = 80, // x16 dr number (0..7), x17 value
+    SVC_STEPPED = 81, // the end of an instruction that runs by itself, see TR_WALK_STEP: x16 where x86 goes on, x17 1 between two rounds of a repeated string instruction
+    SVC_CODE_STOP = 82, // before an instruction whose address is in code_stop_at: whether this vCPU has a breakpoint there. ELR points at the instruction
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -651,7 +669,56 @@ typedef struct {
     uint32_t hv_stimer_adopt_pending_mask;
     uint32_t hv_stimer_adopt_pending_pad;
     uint64_t hv_stimer_adopt_pending_exp[4];
+    // Whether the monitor may fill the views' tables with shared blocks itself (translator, at start), and how often each vCPU did.
+    uint32_t hash_fill, hash_fill_pad;
+    uint64_t stat_fills_here, stat_fills_refused;
+    // Page-table stores, by how: 0 without a lock, 1 with the locks of the tables they are in, 2 with the monitor lock. And by what they did: 0 empty stays empty, 1 empty becomes
+    // present, 2 present becomes empty, 3 nothing or software bits, 4 accessed and dirty bits, 5 another frame or permission. With the tally on, their time too.
+    uint64_t stat_pt_kind[3][6], prof_pt_kind_ticks[3][6];
+    uint64_t stat_pt_tlbi; // how many of them had to take translations out of the TLBs
+    uint32_t pt_fill_free, pt_age_keep; // the first vCPU's: whether an empty entry becomes present without a lock, and whether code pages keep their accessed bit
+    uint64_t stat_pt_age_kept; // accessed bits left set in entries of code pages: see age_kept
+    uint32_t pt_store_fill, pt_free_anywhere; // the first vCPU's: whether an entry that becomes present is filled in at once, and for tests whether lock-free stores aren't only for QEMU's VMs
+    uint64_t stat_pt_store_fills;              // and how many were: see fill_stored
+    uint32_t resume_on, resume_on_pad; // the first vCPU's: whether IRET may go back to the middle of a block, 1 after interrupts, 2 after page faults
+    uint64_t stat_resume_noted, stat_resumed; // see resume_note and resume_back
+    // What the monitor does without its lock, bits of the first vCPU's mon_fast: 1 a Windows guest's addresses aren't looked up as shared directories, 2 a shared block goes into the
+    // view's table if its page is marked already, 4 the same for the end of a translation, 8 a change to the mapping of a marked page. And 16: exits are linked to return points. 32: a kill
+    // leaves the vCPUs' lookup caches alone but for its own entries. 64: a program that is started again gets the view number of its last run, and with it what was translated then.
+    uint32_t mon_fast, mon_fast_pad;
+    uint64_t stat_mon_locks[6]; // how often this vCPU took the lock, by place as in stat_mon_hold
+    uint64_t stat_mon_less[4];  // and how often it did without: shared blocks filled in, links, ends of translations, changes to marked entries
+    uint64_t stat_unlinked[6];  // exits that stay as they are: changed meanwhile, no block there, not where that code starts, from no block, out of reach, lost the exchange
+    uint64_t stat_view_programs, stat_view_again; // address spaces that began to run a known program, and those that got the number of its last run: see view_number
+    // The first vCPU's: whether hardware breakpoints and the trap flag of ring 3 are the monitor's business (else QEMU's emulator runs the vCPU for as long as they are on), and the
+    // addresses that hold a breakpoint on code on some vCPU, now or lately. Blocks end before them and begin at them with SVC_CODE_STOP. The monitor changes the list, under its lock:
+    // first the list, then code_stop_gen, then it kills the blocks made without it.
+    uint32_t debug_regs, code_stop_gen, code_stop_count, code_stop_pad;
+    uint64_t code_stop_at[CODE_STOPS];
+    // Each vCPU's own: single instructions run, and of those built by the host and with no event at their end; passes of SVC_CODE_STOP; hits on code and on data; steps; frames whose
+    // blocks were killed for the list; and single instructions whose end only the monitor's last check found.
+    uint64_t stat_one, stat_one_built, stat_one_quiet, stat_code_stops, stat_code_hits, stat_data_hits, stat_steps_db, stat_code_stop_kills, stat_one_lost;
+    // Where this vCPU is, for whoever has something for it: see engine_ctx_wake. hlt_poll is the monitor's: bit 0, it waits for an interrupt in there and looks by itself; above
+    // it, how many other vCPUs are just leaving it one (ipi_to_waiting). side is the host's. wake_ways 0: every wake throws the vCPU out of the VM, whatever it does.
+    uint32_t hlt_poll, side, wake_ways, wake_pad;
+    uint64_t stat_ipi_direct; // interrupts this vCPU has left for others that way, without a call to the host
+    uint64_t stat_guest_idle; // reads of Hyper-V's guest idle register, each a sleep
+    uint64_t byte_bits[2] __attribute__((aligned(16))); // BYTE_BITS twice, for pmovmskb in translated code: byte n of each half has bit n
+    uint64_t stat_let_go; // how often this vCPU, asked to flush the TLBs of others, had to take return addresses and keys away from one: see others_let_go
+    uint32_t moves_seen, moves_pad; // code_moves as this vCPU's last flush of its TLB found it
+    uint64_t stat_flushes_moved; // flushes that found another number there
+    uint64_t stat_marks_ahead; // pages marked before their code was translated
+    // In the first context, for all vCPUs, away from everything else and always counted up together, as one number: see reset_all_return_stacks. Translated code reads the second for a mov to CR3 that only flushes.
+    uint64_t moves_before[16];
+    uint32_t rs_epoch_all, code_moves;
+    uint64_t moves_after[16];
+    uint64_t ahead_slot;            // the shadow entry with the mark that the code this vCPU asks for will go by, or 0: see mark_ahead
+    uint32_t ahead_lost, ahead_pad; // that mark has gone since
+    uint64_t stat_ahead_lost;       // requests made again for that
+    uint64_t ahead_slot_next, ahead_next; // the same for the page the code runs on into, and that page: the host asks for it in req_r[2], with TR_UNMARKED, once it knows
 } EngineCtx;
+#define BYTE_BITS 0x8040201008040201ULL
+enum { SIDE_VM, SIDE_HOST, SIDE_ASLEEP, SIDE_WOKEN };
 
 #define MON_FP_RES_X87_BIT    1
 #define MON_FP_RELOAD_X87_BIT 3
@@ -703,6 +770,10 @@ _Static_assert((OFF_L1_CACHE - OFF_CTX) == (14ULL << 20) && L1_CACHE_BYTES == CT
                "update L1_CACHE_CTX_DELTA in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, vcpu_count) == CTX_VCPU_COUNT_OFFSET, "update CTX_VCPU_COUNT in Monitor/vectors.s");
 _Static_assert(HASH_BYTES == (1ULL << 21) && MAX_VIEWS <= 512, "update L1 view-tag shift (x19 << 34) in Monitor/vectors.s");
+_Static_assert(OFF_NOTE_L1 + (1ULL << 20) <= OFF_HASH_EL1 && OFF_HASH_EL1 + MAX_VIEWS * HASH_BYTES <= OFF_MIRROR_HEAD, "OFF_HASH_EL1 overlaps its neighbours");
+_Static_assert(OFF_FLAG_DEOPT2 + FLAG_DEOPT_BYTES_1 <= OFF_HASH_VIEWS && OFF_HASH_VIEWS + BLOCKS_MAX * (MAX_VIEWS / 8) <= OFF_HASH_STATE &&
+                   OFF_HASH_STATE + MAX_VIEWS * 8ULL <= OFF_BLOCK_AT && OFF_BLOCK_AT + BLOCK_AT_BYTES <= PRIV_SIZE,
+               "OFF_HASH_VIEWS and OFF_HASH_STATE overlap their neighbours");
 _Static_assert(OFF_RSTACKS + (uint64_t)MAX_VCPUS * MAX_VIEWS * RSTACK_SLOT <= OFF_RMAP2M_HEAD, "return stacks overlap OFF_RMAP2M_HEAD");
 _Static_assert(__builtin_offsetof(EngineCtx, req_a) == 336, "req_a offset changed");
 _Static_assert(__builtin_offsetof(EngineCtx, cr0) == CTX_CR0_OFFSET, "update CTX_CR0 in Monitor/vectors.s");
@@ -741,8 +812,14 @@ typedef struct {
 // One x86 instruction boundary inside a block.
 typedef struct {
     uint16_t arm_word;
-    uint16_t rip_off;
+    uint16_t rip_off; // and PCMAP_NOT_BACK, PCMAP_RSP
 } PcMap;
+#define PCMAP_RIP_OFF 0x3FFFu
+// x4 isn't x86's rsp here: inside a run of pushes or pops that moves it once. Nothing can be delivered here, and a fault needs rsp worked out first.
+#define PCMAP_RSP 0x4000u
+// The code after this boundary counts on something that isn't in a register, and that may have changed by the time an interrupt taken here returns: that a stack slot
+// still holds what a register does, or anything about x87 and MMX. So it can't go on from here then, and a block that begins at this address takes over.
+#define PCMAP_NOT_BACK 0x8000u
 
 enum {
     FDEOPT_LOGIC       = 1,  // AND/OR/XOR: result in dst; CF=0, OF=0, AF=0, ZF/SF/PF from dst
@@ -799,6 +876,7 @@ typedef struct {
 #define HV_FEAT_HYPERCALL         (1u << 5)
 #define HV_FEAT_VP_INDEX          (1u << 6)
 #define HV_FEAT_REFERENCE_TSC     (1u << 9)
+#define HV_FEAT_GUEST_IDLE        (1u << 10)
 #define HV_FEAT_ACCESS_FREQ_MSRS  (1u << 11)
 #define HV_FEAT_STIMER_DIRECT_EDX (1u << 19)
 

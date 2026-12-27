@@ -169,6 +169,16 @@ extern const u8 cc_reads[16];
 
 // Reads up to n guest bytes at va. Returns the count readable (may stop at an unmapped page).
 int tr_fetch(u64 va, u8 *out, int n);
+// The page tr_fetch last read, where the host sees it, and the range the decoder has taken from it without another walk (x86_decode.c).
+extern struct TrNear {
+    u64 page;
+    const u8 *at;
+    u64 lo, hi;
+    // If `from` is set, `at` is a copy of that page, made as the decoder gets to it: a bit of `have` for each 64 bytes copied.
+    const u8 *from;
+    u64 have;
+} tr_near;
+void tr_near_copy(u32 offset, u32 n);
 void x86_decode(u64 rip, Insn *in);
 extern int (*tr_zydis_insn_len_fn)(const u8 *b, int avail, bool compat, bool *out_is_ud);
 int x86_zydis_insn_len(const u8 *b, int avail, bool compat, bool *out_is_ud);
@@ -181,12 +191,15 @@ extern bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_has_i8mm, tr_has_cssc
 extern bool tr_opt_ymm_cache, tr_opt_pmovmskb_shrn;
 extern bool tr_muldiv_hi_live;
 extern bool tr_single_step;
+extern bool tr_step; // the single instruction runs under the monitor's eyes: see TR_WALK_STEP
 extern u32 tr_x87_stubs_mask;
 extern u32 tr_x87_mode;
 extern bool tr_x87_turbo;
 extern bool tr_x87_resident;
 extern u64 tr_ad_page;
 extern bool tr_fpcr_merges_scalar;
+extern bool tr_no_string_look;
+extern bool tr_no_byte_bits;
 extern bool tr_profile_shift_helpers;
 extern bool tr_inline_shr8;
 extern bool tr_page_rep;
@@ -198,7 +211,12 @@ extern u64 tr_const_gpr[16];
 extern u32 tr_zext8_mask;
 extern u32 tr_zext16_mask;
 extern u16 tr_zext32_cur;
+extern u32 tr_byte_masks; // for the instruction being translated: xmm registers with only 00 and FF in their bytes, and above them the upper halves of ymm registers
 extern bool tr_edx_is_cdq, tr_rdx_is_cqo;
+extern int cur_part;
+#ifdef TR_PER_THREAD
+#include "tr_work.h"
+#endif
 
 // True when a 32-bit signed immediate IMUL cannot overflow int32 due to known 8/16-bit zero-extension of rm.
 static inline bool imul32_imm_no_ovf(const Insn *in) {
@@ -371,6 +389,7 @@ void tr_sha256_cache_invalidate(void);
 void tr_emit_shrn_pmovmskb_head(int xmm_src, bool is256, bool known_mask);
 void tr_emit_shrn_pmovmskb_bitscan(int xmm_src, bool is256, bool known_mask, const Insn *bs_in);
 void tr_emit_pmovmskb_exact(int rd, int xmm_src, bool is256);
+void tr_emit_pmovmskb_alone(int rd, int xmm_src, bool is256, bool known_lo, bool known_hi);
 typedef struct {
     u8 base, index, scale, seg, form, low, bits;
 } AlignEntry;
@@ -442,6 +461,9 @@ static inline void bl_abs(u64 target) { bl_rel((int)((i64)(target - tr_cc_va(tr_
 
 // Stub entry points, relative to the stubs region. Filled in by the Swift loader from the monitor image's symbols.
 extern u64 tr_stub_lookup, tr_stub_ret_miss, tr_stub_pushf, tr_stub_sahf;
-extern int cur_part;
 u64 tr_stub_delta(void);
 #define STUB(address) ((address) + tr_stub_delta()) // the copy in reach of the bank currently being written
+
+#ifndef TR_STOPS // Only translate.c has a list of the places in code where a debugger wants to stop. For code of it that is compiled elsewhere (Tests/test-flag-decode-reuse.py) there are none.
+#define stop_in(from, to) ((void)(from), (void)(to), false)
+#endif
