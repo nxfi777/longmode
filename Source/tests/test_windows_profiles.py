@@ -2611,6 +2611,7 @@ int main(int argc, const char *argv[]) {
                     continue
                 self.assertNotIn("/Users/", line, f"Hardcoded /Users/ path in {p}: {line}")
 
+    @unittest.skipUnless((REPO_ROOT / ".github/workflows/pr-build.yml").is_file(), "the original's CI is not part of this repository")
     def test_ci_workflows_yaml_cache_key_parity_and_ast_isolation(self) -> None:
         """Verify pr-build, build-release, and warm-ci-caches YAML parity, split cache isolation, and parallel tests."""
         import importlib.util
