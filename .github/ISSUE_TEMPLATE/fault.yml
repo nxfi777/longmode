@@ -1,0 +1,52 @@
+name: A fault
+description: Something goes wrong in Windows or in the app
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please look through the [known faults](https://github.com/nxfi777/longmode/blob/main/docs/known-issues.md) first.
+        Can a program in Windows get at the Mac, or at another program's memory? Then please [report it privately](https://github.com/nxfi777/longmode/security/advisories/new).
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you do, what did you expect, and what happened instead?
+      description: If it happens in one program, name it and its version.
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac
+      placeholder: M4 Pro, 24 GB, macOS 26.6.2
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows
+      description: The program winver shows the version.
+      placeholder: Windows 11 Pro 26H2
+    validations:
+      required: true
+  - type: dropdown
+    id: original
+    attributes:
+      label: Does it also happen in Virtual Aero Glass?
+      description: It opens the same virtual machine. Copy the machine first, and never run it in both apps at once.
+      options:
+        - I haven't tried
+        - "Yes"
+        - "No"
+    validations:
+      required: true
+  - type: input
+    id: switch
+    attributes:
+      label: Is there a switch that makes it go away?
+      description: Most of our changes can be [switched off one at a time](https://github.com/nxfi777/longmode/blob/main/docs/engine.md).
+      placeholder: VAG_DEBUG_REGS=0
+  - type: textarea
+    id: more
+    attributes:
+      label: Logs, pictures, the program itself
+      description: The logs come from "Export Diagnostics…" in the app's settings. Everything here is public, so look through a file before you attach it. Please don't attach files that belong to Microsoft.

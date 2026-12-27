@@ -2,7 +2,7 @@
 
 QEMU is free software under the GNU General Public License, version 2 or later. Its licence texts are in [`qemu/COPYING`](qemu/COPYING), [`qemu/COPYING.LIB`](qemu/COPYING.LIB) and [`qemu/LICENSE`](qemu/LICENSE), and they apply to everything below.
 
-**Never send any of this to the QEMU project.** It was written with AI, and [QEMU doesn't take code made with AI](https://www.qemu.org/docs/master/devel/code-provenance.html). Please don't report bugs of this version there either. Report them to Longmode.
+**Never send any of this to the QEMU project.** It was written with AI, and [QEMU doesn't take large changes made that way](https://www.qemu.org/docs/master/devel/llm-usage.html). Please don't report bugs of this version there either. Report them to Longmode.
 
 `qemu/` starts from QEMU's own source at the commit named in [`QEMU_UPSTREAM`](QEMU_UPSTREAM). Virtual Aero Glass and the projects before it changed that source; their versions are in the import on the branch `upstream`. In December 2026 Longmode changed these 24 files. Each one says so in its first line. `git log -p -- Source/vendor/qemu` shows every line.
 

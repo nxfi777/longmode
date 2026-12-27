@@ -1,154 +1,68 @@
-# Third-Party Software Notices and Licenses
+# Who made what, and under which licence
 
-Virtual Aero Glass (`Virtual Aero Glass.app`, `vag-agent.exe`, `Setup.exe`, and host tooling) is licensed under the **MIT License** (see [LICENSE](LICENSE)). The application packages and interoperates with the following open-source projects, each governed by its respective license. Pinned upstream commits and checksums are tracked in [`Source/vendor/upstream-sources.json`](Source/vendor/upstream-sources.json).
+## The app and the engine
 
----
+Everything outside the folders in the next table is under the [MIT licence](LICENSE). These people made it:
 
-## WinFsp (Windows File System Proxy)
+| Who | What |
+|---|---|
+| [Sam Henri Gold](https://samhenri.gold) | invented Hybrid Hypervisor, the engine |
+| [nfzerox](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon) | Virtual Intel Mac: the app, and accelerated graphics for Intel versions of macOS |
+| [HongyuS](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon) | Virtual Aero Glass: all that makes the app and the engine run Windows |
+| [AotianNeo](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon) | many ideas in the engine, and parts of its code and of the window |
+| Damon Lu, Ely Wright, Nihaal Sharma, UrkiMimi, Zach Bennoui, いえなが | contributions to these projects, as their About window says |
+| [yang05051](https://github.com/yang05051/VirtualIntelMacOnAppleSilicon), [Ry6000](https://github.com/Ry6000/VirtualIntelMacOnAppleSilicon), [timi2506](https://github.com/timi2506/VirtualIntelMacOnAppleSilicon) | work that Virtual Aero Glass builds on, as its README says |
+| Longmode contributors | the changes listed in [docs/engine.md](docs/engine.md), the documents, the page, the name and the logo |
 
-> **WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos**  
-> Source & releases: <https://github.com/winfsp/winfsp>
+## Other people's work in this repository
 
-- **License**: GNU General Public License v3.0 with the [WinFsp FLOSS License Exception](https://github.com/winfsp/winfsp/blob/master/License.txt)
-- **Usage & Compliance**:
-  - `VirtualAeroGlassTools.iso` redistributes the **unmodified official signed WinFsp v2.2 MSI** (`winfsp-2.2.26323.msi`), verified by pinned SHA-256 at build time.
-  - Guest `virtiofs.exe` (BSD-3-Clause, OSI-approved) dynamically links against `winfsp-x64.dll` / `winfsp-x86.dll` under the WinFsp FLOSS License Exception.
+| Folder | What it is | Licence |
+|---|---|---|
+| `Source/vendor/qemu` | [QEMU](https://www.qemu.org), changed by the projects above and by Longmode. [What we changed](Source/vendor/QEMU_CHANGES.md) | GPL, version 2 or later. Some files have other licences that go with it: [LICENSE](Source/vendor/qemu/LICENSE) |
+| `Source/vendor/qemu/pc-bios` | Firmware for virtual computers, exactly as QEMU ships it | One for each file. [Its README](Source/vendor/qemu/pc-bios/README) says where the sources are, and [QEMU_UPSTREAM](Source/vendor/QEMU_UPSTREAM) which version |
+| `Source/vendor/usbredir` | [usbredir](https://www.spice-space.org/usbredir.html) | Libraries: LGPL, version 2.1 or later. Programs: GPL, version 2 or later |
+| `Source/vendor/win7-drivers` | Setup files for the Windows drivers [viogpu-wddm](https://github.com/utmapp/viogpu-wddm) and [virtio-win](https://github.com/virtio-win/kvm-guest-drivers-windows) | BSD, 3 clauses. Red Hat and contributors |
+| `Source/vendor/patches` | What Virtual Aero Glass changes in seven other projects | That of the project each one changes, in the next table |
+| `Source/VirtualIntelMac/Assets.xcassets/*Icon.imageset` | Pictures of the Windows versions, from [dashboard-icons](https://github.com/homarr-labs/dashboard-icons) | Apache 2.0. The logos they show belong to Microsoft |
+| `site/fonts` | Archivo and Martian Mono | [SIL Open Font License 1.1](site/fonts/OFL.txt) |
 
----
+## What the build downloads
 
-## virtio-win (`kvm-guest-drivers-windows`) & `viogpu-wddm`
+None of this is in the repository. `scripts/build.sh` fetches it, takes GLib and libusb from your Homebrew, and puts all of it into the app on your Mac. If you want to pass on a finished `Longmode.app`, you have to meet the terms of every one of them, and QEMU's.
 
-- **Sources**:
-  - <https://github.com/virtio-win/kvm-guest-drivers-windows>
-  - <https://github.com/utmapp/viogpu-wddm>
-- **License**: BSD-3-Clause (Red Hat, Inc. and contributors)
-- **Usage**:
-  - Windows guest VirtIO-FS kernel driver (`viofs.sys`) and resident service (`virtiofs.exe` / `virtiofs-x86.exe`), built from pinned upstream source with Virtual Aero Glass patches (`Source/vendor/patches/kvm-guest-drivers-viofs-win7.patch`).
-  - Windows WDDM 1.0–2.2 kernel-mode graphics driver (`viogpu3d.sys`) and support utilities (`viogpuap.exe`, `vgpusrv.exe`), built from pinned upstream source with Virtual Aero Glass patches (`Source/vendor/patches/viogpu-wddm-win7-wddm11.patch`).
+| Part | Licence |
+|---|---|
+| [Zydis](https://github.com/zyantific/zydis), which reads x86 instructions for the engine | MIT |
+| [DXMT](https://github.com/HongyuS/dxmt), Direct3D on Metal. By Feifan He for CodeWeavers and others | LGPL, version 2.1 or later |
+| [KosmicKrisp](https://github.com/LunarG/KosmicKrisp) and [Mesa](https://github.com/utmapp/mesa), Vulkan and OpenGL | [MIT](Source/vendor/licenses/Mesa-LICENSE.txt) |
+| [virglrenderer](https://github.com/utmapp/virglrenderer), [libepoxy](https://github.com/utmapp/libepoxy), [d3dmetal-native](https://github.com/utmapp/d3dmetal-native) | MIT |
+| [ANGLE](https://chromium.googlesource.com/angle/angle) | BSD, 3 clauses |
+| [swtpm](https://github.com/stefanberger/swtpm) and [libtpms](https://github.com/stefanberger/libtpms), the virtual TPM | BSD, 3 clauses. The TPM 2.0 code has the Trusted Computing Group's own licence |
+| [OVMF](https://github.com/tianocore/edk2), the UEFI firmware | BSD, 2 clauses, with a patent grant |
+| [SDL](https://www.libsdl.org) and sdl2-compat | zlib |
+| [GLib](https://docs.gtk.org/glib/), JSON-GLib, gettext, [libusb](https://libusb.info) | LGPL, version 2.1 or later |
+| [libslirp](https://gitlab.freedesktop.org/slirp/libslirp), PCRE2 | BSD, 3 clauses |
+| pixman, libX11, libxcb, libXau, libXdmcp | MIT |
+| OpenSSL | Apache 2.0 |
+| [libfdt](https://gitlab.com/qemu-project/dtc) and [keycodemapdb](https://gitlab.com/qemu-project/keycodemapdb), which QEMU's build fetches | GPL, version 2 or later, or BSD, as you like |
 
----
+`VirtualAeroGlassTools.iso`, the disc with the tools for Windows, is one of these downloads. On it are:
 
-## QEMU
+| Part | Licence |
+|---|---|
+| The tools themselves, by HongyuS | MIT |
+| Drivers from viogpu-wddm and virtio-win | BSD, 3 clauses |
+| Mesa | MIT |
+| [Vulkan Loader](https://github.com/KhronosGroup/Vulkan-Loader) | Apache 2.0 |
+| [WinFsp](https://github.com/winfsp/winfsp) by Bill Zissimopoulos: its own signed installer, unchanged | GPL, version 3, with [an exception for free software](https://github.com/winfsp/winfsp/blob/master/License.txt) |
+| [YY-Thunks](https://github.com/Chuyu-Team/YY-Thunks) | MIT |
+| `dxil.dll` from the Windows SDK, signed by Microsoft | Microsoft's terms |
 
-- **Source**: <https://gitlab.com/qemu-project/qemu>
-- **License**: GNU General Public License v2.0 (or later)
-- **Usage**: Vendored out-of-process emulator (`qemu-system-x86_64`, `qemu-img`) including the in-process macOS `virtio-fs-pci` device (`Source/vendor/qemu/hw/virtio/virtio-fs*.{c,h}`) and TPM emulator backend (`--enable-tpm`). Communicates with the MIT-licensed macOS host app solely over QMP and Unix domain sockets. QEMU is strictly kept free of Apache-2.0 OpenSSL (`libcrypto`/`libssl`) and `libtpms` linkage.
+## What isn't here and won't be
 
----
+- **Windows.** You get it from Microsoft, with a licence of your own.
+- **Updates for Windows.** The app fetches the ones it needs from Microsoft's Update Catalog.
+- **Apple's D3DMetal.** Whoever wants to use it brings a copy, under Apple's terms.
+- **Anything by Apple from the projects before this one**, such as their pictures of macOS versions.
 
-## swtpm & libtpms
-
-- **Sources**:
-  - `swtpm` (`v0.10.2`): <https://github.com/stefanberger/swtpm>
-  - `libtpms` (`v0.10.3`): <https://github.com/stefanberger/libtpms>
-- **License**: BSD-3-Clause
-- **Usage**: Local out-of-process virtual TPM 2.0 emulator (`Contents/Resources/Runtime/libexec/swtpm`, statically linking TPM 2.0-only `libtpms`) enabling native Windows 11 UEFI + TPM 2.0 boot and installation without cloud or external host daemons. Communicates with QEMU strictly over a per-VM Unix domain socket.
-
----
-
-## DXMT Neptune
-
-- **Source**: <https://github.com/HongyuS/dxmt> (fork of [3Shain/dxmt](https://github.com/3Shain/dxmt) and [utmapp/dxmt](https://github.com/utmapp/dxmt))
-- **License**: GNU Lesser General Public License v2.1 (or later), Copyright Feifan He / CodeWeavers and contributors
-- **Usage**: Native Apple Silicon Metal 3.x Direct3D 10/11 & DXGI graphics backend dynamically loaded as `libdxmt-native.dylib`.
-
----
-
-## d3dmetal-native
-
-- **Source**: <https://github.com/utmapp/d3dmetal-native>
-- **License**: MIT License, Copyright Turing Software LLC / UTM
-- **Usage**: Open-source pure-`arm64` bridge shim (`libd3dmetal-native.dylib`, built with `Source/vendor/patches/d3dmetal-native-arm64-d3dm4.patch`) that dynamically loads a user-supplied Apple `D3DMetal.framework` when opted in via **D3DMetal Setup…**.
-
----
-
-## KosmicKrisp (Mesa Vulkan-on-Metal ICD)
-
-- **Source**: <https://github.com/LunarG/KosmicKrisp> (LunarG Vulkan SDK `1.4.370.0`, upstream Mesa)
-- **License**: MIT License (full notice bundled in [`Source/vendor/licenses/Mesa-LICENSE.txt`](Source/vendor/licenses/Mesa-LICENSE.txt))
-- **Usage**: Native macOS Metal Vulkan 1.4 ICD (`libvulkan_kosmickrisp.dylib`), SHA-256 verified at build time and bundled into the host runtime to power guest Vulkan 1.4 via `virglrenderer` Venus with zero MoltenVK dependency.
-
----
-
-## Khronos Vulkan-Loader & Vulkan-Headers
-
-- **Sources**:
-  - `Vulkan-Loader` (`vulkan-sdk-1.4.370.0`): <https://github.com/KhronosGroup/Vulkan-Loader>
-  - `Vulkan-Headers` (`vulkan-sdk-1.4.370.0`): <https://github.com/KhronosGroup/Vulkan-Headers>
-- **License**: Apache License 2.0
-- **Usage**: Official Windows Vulkan ICD loader (`vulkan-1.dll`, x64 and x86) built from pinned source with static CRT linkage and bundled inside `VirtualAeroGlassTools.iso` (installed without downgrading any newer existing system loader).
-
----
-
-## Mesa (`neptune` / `triton` / `venus` / `zink` / `d3d12` / `OpenGLOn12` / `softpipe`)
-
-- **Source**: <https://github.com/utmapp/mesa> (fork of <https://gitlab.freedesktop.org/mesa/mesa>)
-- **License**: MIT License
-- **Usage**: Built with `Source/vendor/patches/mesa-triton-win7-ddi.patch` into the Windows guest graphics user-mode drivers (x64 & x86):
-  - `neptune_umd.dll` / `neptune_umd_x86.dll` — Triton D3D8/D3D9Ex-on-D3D11, D3D10/10.1, D3D11, and D3D12 (DDI 0075/0082) user-mode driver.
-  - `vulkan_virtio.dll` / `vulkan_virtio_x86.dll` — VirtIO Venus Vulkan 1.4 ICD with DXGI keyed-mutex WSI (Win10/11) and GDI WSI (Win7/8).
-  - `libgallium_wgl.dll` / `libgallium_wgl_x86.dll` — Unified tiered Gallium WGL OpenGL ICD supporting `OpenGLOn12` (OpenGL 4.2 on Win10/11 with D3D12), hardware `Zink` over Venus (OpenGL 2.1 on Win7–Win11), and `softpipe` (OpenGL 3.3 software fallback).
-
----
-
-## virglrenderer, libepoxy, ANGLE
-
-- **virglrenderer**: <https://github.com/utmapp/virglrenderer> (fork of <https://gitlab.freedesktop.org/virgl/virglrenderer>), **MIT License** — out-of-process VirtIO-GPU 3D server (`virgl_render_server`, `libvirglrenderer.1.dylib`) with Neptune and Venus contexts (`Source/vendor/patches/virglrenderer-metal-shared-shm.patch`).
-- **libepoxy**: <https://github.com/utmapp/libepoxy> (fork of <https://github.com/anholt/libepoxy>), **MIT License** — OpenGL/EGL function pointer dispatch.
-- **ANGLE**: <https://github.com/utmapp/WebKit> (`Source/ThirdParty/ANGLE`, upstream <https://chromium.googlesource.com/angle/angle>), **BSD-3-Clause License** — host OpenGL ES / EGL translation (`Source/vendor/patches/webkit-angle-dylib-loader.patch`).
-
----
-
-## Zydis
-
-- **Source**: <https://github.com/zyantific/zydis> (`v4.1.1`)
-- **License**: MIT License
-- **Usage**: Vendored minimal x86/x86_64 instruction decoder used by Hybrid Hypervisor (`Source/HybridHypervisor`).
-
----
-
-## EDK II (OVMF)
-
-- **Source**: <https://github.com/tianocore/edk2>
-- **License**: BSD-2-Clause-Patent
-- **Usage**: Bundled UEFI firmware images (`OVMF_CODE.fd`, `OVMF_VARS.fd`, SHA-256 verified against `BuildReceipt.plist`) for modern Windows UEFI booting.
-
----
-
-## libusb & usbredir
-
-- **libusb**: <https://libusb.info> — **GNU Lesser General Public License v2.1 (or later)** (`Source/vendor/patches/libusb-darwin-cancel-bulk-stream.patch`)
-- **usbredir**: <https://www.spice-space.org/usbredir.html> — **GNU Lesser General Public License v2.1 (or later)**
-- **Usage**: USB device capture and redirection in the macOS USB helper.
-
----
-
-## YY-Thunks
-
-- **Source**: <https://github.com/Chuyu-Team/YY-Thunks> (`v1.2.3`)
-- **License**: MIT License
-- **Usage**: Windows XP SP3 / Vista / Windows 7 SP1 ABI compatibility thunks for statically linked guest user-mode binaries (`vag-agent`, `Setup.exe`, `d3dprobe`).
-
----
-
-## dashboard-icons
-
-- **Source**: <https://github.com/homarr-labs/dashboard-icons> (Windows icons by [lammersbjorn](https://github.com/lammersbjorn))
-- **License**: Apache License 2.0
-- **Usage**: Bundled Windows OS artwork in the VM library and creation wizard. Microsoft and Windows trademarks remain the property of Microsoft Corporation.
-
----
-
-## Wine Direct3D Test Suite (Developer Conformance Only — Not Bundled)
-
-- **Source**: <https://github.com/wine-mirror/wine> (`wine-11.0`)
-- **License**: GNU Lesser General Public License v2.1 (or later)
-- **Usage**: Fetched on demand by `Source/scripts/build-wine-dx-tests.py` for developer Direct3D/DXGI conformance testing only; never committed to the repository or bundled in releases.
-
----
-
-## Proprietary Third-Party Software Non-Redistribution Boundaries
-
-1. **Microsoft Windows Updates (`.msu` / `.cab`)**: Distributed release artifacts (`VirtualAeroGlass.dmg`, `VirtualAeroGlass.zip`, and `VirtualAeroGlassTools.iso`) strictly contain **no** proprietary Microsoft `.msu` or `.cab` update binaries. `Source/support/windows-updates-catalog.json` stores public catalog metadata only; users' Macs download verified `.msu` files directly from official Microsoft Update Catalog HTTPS servers into their local `UpdatesCache/` during local VM setup.
-2. **Apple D3DMetal (`D3DMetal.framework`)**: Apple's `D3DMetal.framework` and its shader compiler libraries (`libmetalirconverter`, `libdxcompiler`, `libdxilconv`, `libdxccontainer`) are proprietary Apple software and are **never** committed, bundled, redistributed, or automatically downloaded (enforced by automated packaging checks). Built-in open-source DXMT Neptune is always the default; users who opt into Apple D3DMetal supply `D3DMetal.framework` locally under Apple's license via **D3DMetal Setup…**.
-3. **Microsoft Windows SDK `dxil.dll`**: On Windows 10/11 driver builds, `build-win7-drivers.ps1` stages the unmodified Microsoft-signed Windows SDK `dxil.dll` (required by Windows D3D12 / Mesa `OpenGLOn12` DXIL signing validation) with Microsoft's original Authenticode signature intact and never re-signed.
+Windows, Microsoft and Hyper-V are trademarks of Microsoft. Mac, macOS, Metal, Rosetta and Apple silicon are trademarks of Apple. AMD, Intel and all other names belong to their owners. They're used here only to say what the software works with.
