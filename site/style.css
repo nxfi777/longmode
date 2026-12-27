@@ -33,7 +33,9 @@ section { padding-block: clamp(3.5rem, 7.6vw, 6.5rem) }
 
 /* Top */
 .top { display: flex; align-items: center; justify-content: space-between; gap: 1.5rem; padding-block: 1.5rem }
-.top svg { display: block; height: 2rem; width: auto; margin-left: -.05rem }
+/* The frame ends at the baseline, so that the letters sit level with the links; the g hangs below it */
+.top svg { display: block; height: 2rem; width: auto; margin-left: -.05rem; overflow: visible }
+.top > a { padding-block: .5rem; margin-block: -.5rem }
 .top nav { display: flex; gap: clamp(1rem, 3vw, 2.25rem); font-size: 1rem }
 .top nav a { text-decoration: none; padding-block: .6rem }
 .top nav a:hover { text-decoration: underline }
@@ -119,6 +121,7 @@ pre { font: .9375rem/1.9 var(--mono); background: var(--purple-deep); border-rad
 .shell { position: relative; margin-block: 1.75rem }
 .copy { position: absolute; top: .7rem; right: .7rem; font: 600 .9375rem/1 var(--text); color: var(--ink); background: var(--line); border: 0; border-radius: 99px; padding: .7rem 1.05rem; cursor: pointer }
 .copy:hover { background: var(--unset) }
+@media (pointer: coarse) { .copy { padding-block: .92rem } }
 
 /* The family line, like a git graph */
 .line { list-style: none; padding: 0; margin-bottom: 2rem }

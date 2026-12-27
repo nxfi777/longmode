@@ -46,8 +46,11 @@
     <p>Apple’s chips have no such switch. Longmode gives them one. It turns x64 code into Arm code as it runs and keeps the rest of the processor in step with it: page tables, interrupts, flags, debug registers.</p>
   </div>
   <figure>
-    <img src="img/windbg.webp" width="1600" height="1249" alt="WinDbg on Windows 11 with the registers rax to r15 of an x64 test program in its command window" loading="lazy" decoding="async">
-    <figcaption>WinDbg in Longmode with the registers of an x64 program.</figcaption>
+    <picture>
+      <source media="(max-width: 600px)" srcset="img/windbg-phone.webp" width="800" height="645">
+      <img src="img/windbg.webp" width="1578" height="1239" alt="WinDbg connected to the kernel of the Windows it runs in. The command rdmsr c0000080 answers 00000000`00000d01. Below it are the loaded test driver lmtest with its x64 code, and nt!KiSystemCall64 beginning with swapgs." loading="lazy" decoding="async">
+    </picture>
+    <figcaption>WinDbg reads the kernel of the Windows it runs in: the switch is on. <code>lmtest</code> is a driver of ours.</figcaption>
   </figure>
 </section>
 
@@ -58,9 +61,9 @@
     <colgroup><col style="width:16%"><col style="width:43%"><col></colgroup>
     <thead><tr><td></td><th scope="col">Windows 11 on Arm</th><th scope="col" class="ours">Longmode</th></tr></thead>
     <tbody>
-      <tr><th scope="row">x64 drivers</th><td data-in="Windows 11 on Arm"><p>Don’t load. “Any kernel mode components must be compiled as Arm64.”</p><p><a href="https://learn.microsoft.com/en-us/windows/arm/apps-on-arm-x86-emulation">Microsoft’s documentation</a></p></td><td data-in="Longmode"><p>Load. Windows runs in test mode, so drivers with a test signature do too.</p></td></tr>
+      <tr><th scope="row">x64 drivers</th><td data-in="Windows 11 on Arm"><p>Don’t load. “Any kernel mode components must be compiled as Arm64.”</p><p><a href="https://learn.microsoft.com/en-us/windows/arm/apps-on-arm-x86-emulation">Microsoft’s documentation</a></p></td><td data-in="Longmode"><p>Load, and yours only needs a test signature. <a href="https://github.com/nxfi777/longmode/blob/main/Source/HybridHypervisor/Tests/windows-driver">One of ours</a> checks breakpoints, watchpoints and single steps in the kernel.</p></td></tr>
       <tr><th scope="row">x64dbg</th><td data-in="Windows 11 on Arm"><p>Starts with a warning: “This system is not supported by x64dbg and will cause unexpected behavior.”</p><p><a href="https://github.com/x64dbg/x64dbg/blob/e77968e1d34efdda59ca50260a4d1dcfdfbca5fa/src/gui/Src/Gui/MainWindow.cpp#L1067">x64dbg’s source</a></p></td><td data-in="Longmode"><p>Works. In our test it stopped at 50 of 50 breakpoints and 50 of 50 watchpoints, and so did WinDbg’s engine.</p></td></tr>
-      <tr><th scope="row">Windows itself</th><td data-in="Windows 11 on Arm"><p>The Arm64 build.</p></td><td data-in="Longmode"><p>The x64 build, the one most of your users have.</p></td></tr>
+      <tr><th scope="row">Windows itself</th><td data-in="Windows 11 on Arm"><p>The Arm64 build.</p></td><td data-in="Longmode"><p>The x64 build, the one most of your users have. WinDbg can read its kernel while it runs.</p></td></tr>
       <tr><th scope="row">Support</th><td data-in="Windows 11 on Arm"><p>Microsoft’s.</p></td><td data-in="Longmode"><p>None. This is a young open-source project.</p></td></tr>
     </tbody>
   </table>
@@ -109,11 +112,13 @@
   <h2>What doesn’t work</h2>
   <ul class="limits">
     <li><b>Sleep</b> Windows doesn’t come back from it: the picture stays frozen. Turn sleep off in Windows.</li>
+    <li><b>WinDbg’s window can lag</b> The last lines stay invisible until it draws itself again. <a href="https://github.com/nxfi777/longmode/blob/main/docs/known-issues.md#you-may-notice-these">One command in Windows cures it</a>.</li>
     <li><b>Secure Boot</b> The graphics driver isn’t signed by Microsoft, so Windows runs in test mode with Secure Boot off.</li>
+    <li><b>Fast breakpoints in the kernel</b> They stop where they should. But while one is set, kernel code runs at less than 1% of its speed.</li>
     <li><b>Games with kernel anti-cheat</b> They refuse virtual machines, and we won’t help anyone around that.</li>
     <li><b>Malware analysis</b> Nobody has reviewed the engine for security. Don’t trust it to hold something hostile.</li>
     <li><b>Not measured yet</b> 3D graphics, network and USB.</li>
-    <li><b>17 known faults</b> <a href="https://github.com/nxfi777/longmode/blob/main/docs/known-issues.md">Each one is written down</a>, with what it can do to you.</li>
+    <li><b>18 known faults</b> <a href="https://github.com/nxfi777/longmode/blob/main/docs/known-issues.md">Each one is written down</a>, with what it can do to you.</li>
   </ul>
 </section>
 
