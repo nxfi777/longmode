@@ -1,11 +1,10 @@
 # What Longmode takes from Virtual Aero Glass (scripts/import-upstream.sh reads this list; gitignore patterns, last match wins).
 # Left out: everything that only serves old Mac guests. A large part of it is Apple's own (system frameworks, installer
 # artwork, wallpapers, boot images) and must not be published here. Also left out: other companies' app icons, screenshots,
-# ready-made binaries and the original's release workflows.
+# ready-made binaries, the original's release workflows and its documents.
 /.gitattributes
 /LICENSE
 /THIRD_PARTY_NOTICES.md
-/docs/
 /Source/HybridHypervisor/
 /Source/VirtualAeroGlass.xcodeproj/
 /Source/VirtualIntelMac/
