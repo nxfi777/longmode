@@ -655,9 +655,13 @@ static inline NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
     BOOL noAVX = [NSProcessInfo.processInfo.environment[@"VIM_WIN_NO_AVX"] isEqual:@"1"];
     // Userland-only modern non-AVX-512 ISA extensions supported by both HVDBT
     // and QEMU TCG across Windows 7 SP1 through Windows 11.
+    // Not ADX or GFNI: programs choose their code by these flags, and ARM has nothing like either. A row of
+    // big-number products with ADX's two carry chains takes about six times as long as the usual one with
+    // mulq, which Windows' own cryptography falls back to (RSA of every driver at every start), and
+    // gf2p8affineqb 35 cycles where two pshufb take 10.
     NSString *const modernUserlandFeatures =
-        @"+adx,+rdseed,+sha-ni,+clflushopt,+clwb,+vaes,+vpclmulqdq,"
-         "+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+avx-vnni,+gfni";
+        @"-adx,+rdseed,+sha-ni,+clflushopt,+clwb,+vaes,+vpclmulqdq,"
+         "+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+avx-vnni,-gfni";
     if (!caps.requiresPrefetchW) {
         if (noAVX) return @"max,-avx,-xsave";
         return [@"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+pcid,-tsc-deadline,-invpcid,"
