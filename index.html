@@ -25,9 +25,10 @@
 
 <section class="wrap hero">
   <h1>x64 Windows, <br>down to <br class="phone">the kernel.</h1>
-  <p class="lead">Longmode runs the Intel and AMD edition of Windows 11 on a Mac with Apple silicon. The kernel, the drivers and the programs are all x64, so WinDbg and x64dbg have a whole x64 system in front of them.</p>
-  <p class="act"><a class="button" href="https://github.com/nxfi777/longmode">Get the source</a> <span class="muted">You build it yourself. There is no ready-made download.</span></p>
+  <p class="lead">Longmode is a virtual machine for Macs with Apple silicon. It runs the Intel and AMD edition of Windows 11 by turning x64 code into Arm code. The kernel, the drivers and the programs are all x64, so WinDbg and x64dbg have a whole x64 system in front of them.</p>
+  <p class="act"><a class="button" href="https://github.com/nxfi777/longmode">Get the source</a> <span class="muted">You build it yourself, with Xcode on macOS&nbsp;26. There is no ready-made download.</span></p>
   <figure class="efer">
+    <figcaption><span>The register EFER in a running Windows 11. Bit 10 is on: the processor is in long mode, its 64-bit state.</span> <code>0x0000000000000D01</code></figcaption>
     <div class="bits" role="img" aria-label="The 64 bits of the register EFER as switches. Four are on: bit 11, bit 10, bit 8 and bit 0."><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span><i></i><i></i><i></i><i></i><i class="set" style="--at:1.5s"></i><i class="set" style="--at:1.05s"></i><i></i><i class="set" style="--at:.5s"></i></span><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i class="set" style="--at:1.7s"></i></span></div>
     <ol class="names">
       <li style="--i:20;--b:2;--step:1;--pi:4;--pb:0;--pstep:4;--at:1.5s"><code><span>11</span> NXE</code>no-execute enabled</li>
@@ -35,60 +36,58 @@
       <li style="--i:23;--b:2;--step:3;--pi:7;--pb:0;--pstep:2;--at:.5s"><code><span>8</span> LME</code>long mode enabled</li>
       <li style="--i:31;--b:3;--step:4;--pi:15;--pb:1;--pstep:1;--at:1.7s"><code><span>0</span> SCE</code>SYSCALL enabled</li>
     </ol>
-    <figcaption><span>The register EFER, read from a running Windows 11 in Longmode</span> <code>0x0000000000000D01</code></figcaption>
   </figure>
 </section>
 
 <section class="wrap story">
   <div>
     <h2>The switch your Mac doesn’t have</h2>
-    <p>Every x64 processor starts as if it were an Intel 8086 from 1978. To get out of there, the system sets bit 8 of a register called EFER and turns on paging. The processor answers by setting bit 10. AMD named that state long mode, and only there does 64-bit code run.</p>
-    <p>Apple’s chips have no such switch. Longmode gives them one. It turns x64 code into Arm code as it runs and keeps the rest of the processor in step with it: page tables, interrupts, flags, debug registers.</p>
+    <p>Every x64 processor starts as if it were an Intel 8086 from 1978. The way out leads through protected mode. There the system sets bit 8 of a register called EFER and turns on paging, and the processor answers by setting bit 10. AMD named that state long mode, and only there does 64-bit code run.</p>
+    <p>Apple’s chips have no such switch, so Longmode gives them one. It translates the code as it runs and keeps the rest of the processor in step with it: page tables, interrupts, flags, debug registers.</p>
   </div>
   <figure>
-    <picture>
-      <source media="(max-width: 600px)" srcset="img/windbg-phone.webp" width="800" height="645">
+    <a href="img/windbg.webp" aria-label="The whole picture"><picture>
+      <source media="(max-width: 600px)" srcset="img/windbg-phone.webp" width="832" height="350">
       <img src="img/windbg.webp" width="1578" height="1239" alt="WinDbg connected to the kernel of the Windows it runs in. The command rdmsr c0000080 answers 00000000`00000d01. Below it are the loaded test driver lmtest with its x64 code, and nt!KiSystemCall64 beginning with swapgs." loading="lazy" decoding="async">
-    </picture>
+    </picture></a>
     <figcaption>WinDbg reads the kernel of the Windows it runs in: the switch is on. <code>lmtest</code> is a driver of ours.</figcaption>
   </figure>
 </section>
 
 <section class="wrap" style="border-top:1px solid var(--line)">
   <h2>Why not Windows on Arm?</h2>
-  <p>For using x64 programs, take it. Microsoft supports it, and it has an emulator for them. Longmode is for the work where almost x64 isn’t enough.</p>
+  <p>If you only want to use x64 programs, choose Windows on Arm. Microsoft supports it, and it has an emulator for them. Longmode is for work that needs the x64 kernel itself.</p>
   <table class="compare">
     <colgroup><col style="width:16%"><col style="width:43%"><col></colgroup>
     <thead><tr><td></td><th scope="col">Windows 11 on Arm</th><th scope="col" class="ours">Longmode</th></tr></thead>
     <tbody>
-      <tr><th scope="row">x64 drivers</th><td data-in="Windows 11 on Arm"><p>Don’t load. “Any kernel mode components must be compiled as Arm64.”</p><p><a href="https://learn.microsoft.com/en-us/windows/arm/apps-on-arm-x86-emulation">Microsoft’s documentation</a></p></td><td data-in="Longmode"><p>Load, and yours only needs a test signature. <a href="https://github.com/nxfi777/longmode/blob/main/Source/HybridHypervisor/Tests/windows-driver">One of ours</a> checks breakpoints, watchpoints and single steps in the kernel.</p></td></tr>
-      <tr><th scope="row">x64dbg</th><td data-in="Windows 11 on Arm"><p>Starts with a warning: “This system is not supported by x64dbg and will cause unexpected behavior.”</p><p><a href="https://github.com/x64dbg/x64dbg/blob/e77968e1d34efdda59ca50260a4d1dcfdfbca5fa/src/gui/Src/Gui/MainWindow.cpp#L1067">x64dbg’s source</a></p></td><td data-in="Longmode"><p>Works. In our test it stopped at 50 of 50 breakpoints and 50 of 50 watchpoints, and so did WinDbg’s engine.</p></td></tr>
-      <tr><th scope="row">Windows itself</th><td data-in="Windows 11 on Arm"><p>The Arm64 build.</p></td><td data-in="Longmode"><p>The x64 build, the one most of your users have. WinDbg can read its kernel while it runs.</p></td></tr>
+      <tr><th scope="row">x64 drivers</th><td data-in="Windows 11 on Arm"><p>They don’t load. “Any kernel mode components must be compiled as Arm64.”</p><p><a href="https://learn.microsoft.com/en-us/windows/arm/apps-on-arm-x86-emulation">Microsoft’s documentation</a></p></td><td data-in="Longmode"><p>They load. For your own, a test signature is enough. <a href="https://github.com/nxfi777/longmode/blob/main/Source/HybridHypervisor/Tests/windows-driver">One of ours</a> checks breakpoints, watchpoints and single steps in the kernel.</p></td></tr>
+      <tr><th scope="row">x64dbg</th><td data-in="Windows 11 on Arm"><p>It starts with a warning: “This system is not supported by x64dbg and will cause unexpected behavior.”</p><p><a href="https://github.com/x64dbg/x64dbg/blob/e77968e1d34efdda59ca50260a4d1dcfdfbca5fa/src/gui/Src/Gui/MainWindow.cpp#L1067">x64dbg’s source</a></p></td><td data-in="Longmode"><p>It works. In our test with 64-bit programs it stopped at 50 of 50 breakpoints and 50 of 50 watchpoints, and so did WinDbg’s engine.</p></td></tr>
+      <tr><th scope="row">Windows itself</th><td data-in="Windows 11 on Arm"><p>The Arm64 build.</p></td><td data-in="Longmode"><p>The x64 build, the one most of your users have. WinDbg can read its kernel while it runs, and <a href="https://github.com/nxfi777/longmode/blob/main/Source/HybridHypervisor/Tests/windows-debugger">a debugger outside can stop it</a>.</p></td></tr>
       <tr><th scope="row">Support</th><td data-in="Windows 11 on Arm"><p>Microsoft’s.</p></td><td data-in="Longmode"><p>None. This is a young open-source project.</p></td></tr>
     </tbody>
   </table>
-  <p>Parallels Desktop can start x64 Windows as well, as an early preview. <a href="https://kb.parallels.com/en/130217">Its documentation</a> lists one virtual processor, a start of 2 to 7 minutes, and no way to create a new Windows 11 machine (March 2026).</p>
+  <p>Parallels Desktop can start x64 Windows as well, as an early preview. <a href="https://kb.parallels.com/en/130217">Its documentation</a> lists one virtual processor, a start of 2 to 7 minutes, and no way to create a new Windows 11 machine (March 2026). UTM can start it too, with QEMU’s own emulator. Longmode replaces that emulator for almost everything after the first seconds. We haven’t timed the two against each other.</p>
 </section>
 
 <section class="board" id="speed">
   <div class="wrap">
     <h2>Windows starts in 12.6 seconds. A single step takes 35 µs.</h2>
-    <p>Longmode is built on Virtual Aero Glass, whose engine was fast at computing already. Starting Windows, opening tools and stepping through code were slow, so that’s what we worked on.</p>
-    <p class="key"><span><i style="--c:var(--was)"></i>time Virtual Aero Glass needs, in 64 parts</span> <span><i style="--c:var(--gold)"></i>what Longmode needs</span></p>
+    <p>Longmode is built on Virtual Aero Glass, whose engine was fast at computing already. Starting Windows, opening tools and stepping through code were slow, so that’s what we worked on. Inside the kernel, breakpoints and steps <a href="#limits">are still slow</a>.</p>
+    <p class="key"><span><i style="--c:var(--was)"></i>the whole row: the time before</span> <span><i style="--c:var(--gold)"></i>in gold: the time with Longmode</span></p>
     <table class="times">
       <thead><tr><td></td><td class="cells"></td><th scope="col" class="num">before</th><th scope="col" class="num">Longmode</th></tr></thead>
       <tbody>
-        <tr><th scope="row">Hitting a hardware breakpoint</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:6"></span></td><td class="num muted">450 µs</td><td class="num ours">40 µs</td></tr>
-        <tr><th scope="row">A single step</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:8"></span></td><td class="num muted">286 µs</td><td class="num ours">35 µs</td></tr>
-        <tr><th scope="row">From power-on to the Start menu</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:27"></span></td><td class="num muted">30.3 s</td><td class="num ours">12.6 s</td></tr>
-        <tr><th scope="row">Load on one core while Windows idles</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:32"></span></td><td class="num muted">6%</td><td class="num ours">3%</td></tr>
+        <tr><th scope="row">A hardware breakpoint in a program</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:6"></span></td><td class="num muted">450 µs</td><td class="num ours">40 µs</td></tr>
+        <tr><th scope="row">A single step in a program</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:8"></span></td><td class="num muted">286 µs</td><td class="num ours">35 µs</td></tr>
+        <tr><th scope="row">From power-on until the Start menu runs</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:27"></span></td><td class="num muted">30.3 s</td><td class="num ours">12.6 s</td></tr>
         <tr><th scope="row">Opening WinDbg again</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:39"></span></td><td class="num muted">3.9 s</td><td class="num ours">2.4 s</td></tr>
         <tr><th scope="row">Opening x64dbg again</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:43"></span></td><td class="num muted">1.0 s</td><td class="num ours">0.7 s</td></tr>
         <tr><th scope="row">Computing time in seven benchmarks</th><td class="cells" aria-hidden="true"><span class="row64" style="--n:64"></span></td><td class="num muted">100%</td><td class="num ours">100%</td></tr>
       </tbody>
     </table>
-    <p class="how">Medians on an M4 Pro with 24 GB and macOS 26, Windows 11 Pro 26H2 with eight virtual processors, both engines in turns. For breakpoints and steps, “before” is an early build of ours with the original’s breakpoint code, because the original could crash in that test. <a href="https://github.com/nxfi777/longmode/blob/main/docs/measurements.md">All results and how they were measured</a></p>
-    <p class="how">Next to Rosetta, Apple’s own translator, small programs need about as much work and large ones 3 to 13% more.</p>
+    <p class="how">Medians on an M4 Pro with 24 GB and macOS 26, Windows 11 Pro 26H2 with eight virtual processors, both engines in turns. “Before” is Virtual Aero Glass. For breakpoints and steps it is an early build of ours with the original’s breakpoint code, because the original could crash in that test. The Start menu counts from the moment Windows starts its process. <a href="https://github.com/nxfi777/longmode/blob/main/docs/measurements.md">All results and how they were measured</a></p>
+    <p class="how">Compared with Rosetta, Apple’s own translator, 13 small test programs needed 6% fewer processor cycles, and generated programs of up to 0.9 MB needed 3 to 13% more.</p>
   </div>
 </section>
 
@@ -105,7 +104,7 @@
         <tr><td>jne&nbsp;&nbsp; sum</td><td>cbnz&nbsp;&nbsp;x2, sum</td><td>Tests the counter itself. The flags of the last <code>dec</code> follow when the loop ends.</td></tr>
     </tbody>
   </table>
-  <p style="margin-top:2rem">When a debugger stops the program, Longmode works out which x64 instruction the Arm code had reached and hands over the registers as they stood there. <a href="https://github.com/nxfi777/longmode/blob/main/docs/engine.md">How the engine works</a></p>
+  <p style="margin-top:2rem">When a debugger stops the program, Longmode works out which x64 instruction the Arm code had reached and hands over the registers as they stood there. One thing isn’t exact yet: at about 1 in 100 watchpoints, a flag that no instruction reads shows an earlier value. <a href="https://github.com/nxfi777/longmode/blob/main/docs/engine.md">How the engine works</a></p>
 </section>
 
 <section class="wrap split" id="limits">
@@ -114,10 +113,11 @@
     <li><b>Sleep</b> Windows doesn’t come back from it: the picture stays frozen. Turn sleep off in Windows.</li>
     <li><b>WinDbg’s window can lag</b> The last lines stay invisible until it draws itself again. <a href="https://github.com/nxfi777/longmode/blob/main/docs/known-issues.md#you-may-notice-these">One command in Windows cures it</a>.</li>
     <li><b>Secure Boot</b> The graphics driver isn’t signed by Microsoft, so Windows runs in test mode with Secure Boot off.</li>
-    <li><b>Fast breakpoints in the kernel</b> They stop where they should. But while one is set, kernel code runs at less than 1% of its speed.</li>
+    <li><b>Hardware breakpoints slow the kernel</b> They stop where they should. But while one is set in the kernel, kernel code runs at less than 1% of its speed. <code>int3</code>, the kind that WinDbg’s <code>bp</code> sets, doesn’t slow anything.</li>
+    <li><b>Hyper-V and Memory integrity</b> They need a processor that can run virtual machines itself. Windows doesn’t see one here.</li>
     <li><b>Games with kernel anti-cheat</b> They refuse virtual machines, and we won’t help anyone around that.</li>
     <li><b>Malware analysis</b> Nobody has reviewed the engine for security. Don’t trust it to hold something hostile.</li>
-    <li><b>Not measured yet</b> 3D graphics, network and USB.</li>
+    <li><b>Not tested yet</b> WinDbg on a second computer (for stopping the kernel from outside we used a small debugger of our own), 3D graphics, USB, shared folders, and other versions of Windows.</li>
     <li><b>18 known faults</b> <a href="https://github.com/nxfi777/longmode/blob/main/docs/known-issues.md">Each one is written down</a>, with what it can do to you.</li>
   </ul>
 </section>
@@ -131,7 +131,7 @@
       <li><b>Virtual Aero Glass</b> by HongyuS: the same for Windows, from Vista to 11, with accelerated graphics.</li>
       <li><b>Longmode</b>: a reworked engine for x64 Windows, with debugging that stops where it should.</li>
     </ol>
-    <p>About 7,000 lines here are ours. The rest isn’t, and with QEMU that is more than four million. Our changes were written with AI and tested against the original. QEMU <a href="https://www.qemu.org/docs/master/devel/llm-usage.html">doesn’t take large changes made that way</a>, so please don’t send them there.</p>
+    <p>We wrote about 7,000 lines, not counting the tests. Everything else is the work of others: with QEMU, more than four million lines. Ours were written with AI. We compared what they compute with Rosetta and with QEMU’s emulator, not yet with a real x64 processor. QEMU <a href="https://www.qemu.org/docs/master/devel/llm-usage.html">doesn’t take large changes made that way</a>, so please don’t send them there.</p>
     <p>MIT, with parts under the GPL and other licences. <a href="https://github.com/nxfi777/longmode/blob/main/THIRD_PARTY_NOTICES.md">Who made what, under which licence</a></p>
   </div>
 </section>
@@ -139,12 +139,13 @@
 <section class="wrap split" id="build">
   <h2>Build it</h2>
   <div>
-    <p>You need a Mac with Apple silicon and macOS 26, Xcode 26 or later, Homebrew, and Windows 11 for x64 from Microsoft with a licence of your own.</p>
-    <div class="shell"><pre><code>git clone https://github.com/nxfi777/longmode
+    <p>You need a Mac with Apple silicon and macOS 26, Xcode 26 or later, Homebrew, and Windows 11 for x64 from Microsoft with a licence of your own. Nobody has tried macOS 27 yet.</p>
+    <div class="shell"><pre><code>brew install glib libusb ninja pixman sdl2-compat
+git clone https://github.com/nxfi777/longmode
 cd longmode
 scripts/build.sh
 open build/Longmode.app</code></pre></div>
-    <p>The script fetches the parts that aren’t ours to publish and compares their checksums. <a href="https://github.com/nxfi777/longmode/blob/main/docs/BUILDING.md">Every step, and what to do when one fails</a></p>
+    <p>The script builds the engine, QEMU and the app. The graphics libraries, the firmware, the virtual TPM and the Windows drivers come ready-made from Virtual Aero Glass, and it compares their checksums. <a href="https://github.com/nxfi777/longmode/blob/main/docs/BUILDING.md">Every step, and what to do when one fails</a></p>
   </div>
 </section>
 
