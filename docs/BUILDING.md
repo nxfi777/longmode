@@ -20,6 +20,8 @@ open build/Longmode.app
 
 The folder's path must not contain a space, because QEMU's build can't handle one. `JOBS=4 scripts/build.sh` leaves more of the Mac to you while it runs. After a change, run the script again. It does only what the change needs.
 
+The downloads are 130 MB. After them, everything up to QEMU takes about a minute and a half on an M4 Pro.
+
 ## What the script does
 
 1. **Checks what is there** and says how to get what isn't.
