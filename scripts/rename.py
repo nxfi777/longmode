@@ -83,12 +83,13 @@ def renamed(text: str) -> str:
 def main() -> int:
     check = "--check" in sys.argv[1:]
     left = 0
-    files = sorted({p for pattern in NAMED for p in ROOT.glob(pattern) if p.is_file()} | {ROOT / f for f, _, _ in EXACT})
+    named = {p for pattern in NAMED for p in ROOT.glob(pattern) if p.is_file()}
+    files = sorted(named | {ROOT / f for f, _, _ in EXACT})
     for path in files:
         name = str(path.relative_to(ROOT))
         with open(path, encoding="utf-8", newline="") as f:
             before = f.read()
-        after = renamed(before) if any(path.match(p.replace("**/", "")) for p in NAMED) else before
+        after = renamed(before) if path in named else before
         for f, old, new in EXACT:
             if f == name:
                 after = after.replace(old, new)

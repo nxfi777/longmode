@@ -1,14 +1,14 @@
 /* Main Menu */
 "AYu-sK-qS6.title" = "主菜单";
 
-/* Virtual Aero Glass */
-"1Xt-HY-uBw.title" = "Virtual Aero Glass";
+/* Longmode */
+"1Xt-HY-uBw.title" = "Longmode";
 
-/* Virtual Aero Glass */
-"uQy-DD-JDr.title" = "Virtual Aero Glass";
+/* Longmode */
+"uQy-DD-JDr.title" = "Longmode";
 
-/* About Virtual Aero Glass */
-"5kV-Vb-QxS.title" = "关于 Virtual Aero Glass";
+/* About Longmode */
+"5kV-Vb-QxS.title" = "关于 Longmode";
 
 /* Preferences… */
 "BOF-NM-1cW.title" = "偏好设置…";
@@ -19,8 +19,8 @@
 /* Services */
 "hz9-B4-Xy5.title" = "服务";
 
-/* Hide Virtual Aero Glass */
-"Olw-nP-bQN.title" = "隐藏 Virtual Aero Glass";
+/* Hide Longmode */
+"Olw-nP-bQN.title" = "隐藏 Longmode";
 
 /* Hide Others */
 "Vdr-fp-XzO.title" = "隐藏其他";
@@ -28,8 +28,8 @@
 /* Show All */
 "Kd2-mp-pUS.title" = "全部显示";
 
-/* Quit Virtual Aero Glass */
-"4sb-4s-VLi.title" = "退出 Virtual Aero Glass";
+/* Quit Longmode */
+"4sb-4s-VLi.title" = "退出 Longmode";
 
 /* File */
 "dMs-cI-mzQ.title" = "文件";
@@ -370,5 +370,5 @@
 /* Help */
 "F2S-fz-NVQ.title" = "帮助";
 
-/* Virtual Aero Glass Help */
-"FKE-Sm-Kum.title" = "Virtual Aero Glass 帮助";
+/* Longmode Help */
+"FKE-Sm-Kum.title" = "Longmode 帮助";
