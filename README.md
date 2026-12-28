@@ -31,7 +31,7 @@ We tested this with Windows 11 Pro 26H2 for x64, on an M4 Pro with macOS 26:
 - programs that compute: 7-Zip, Stockfish, CoreMark, Cinebench
 - the network, through the Mac's own connection
 
-The rest comes from Virtual Aero Glass, and we haven't tested it: other versions of Windows, accelerated 3D graphics, USB and shared folders.
+The rest comes from Virtual Aero Glass, and we haven't tested it: setting up Windows in the app's own window (we did it with scripts), other versions of Windows, accelerated 3D graphics, USB and shared folders.
 
 ## What doesn't
 
