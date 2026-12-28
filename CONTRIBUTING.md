@@ -2,7 +2,7 @@
 
 ## Report a fault
 
-First look through the [18 known faults](docs/known-issues.md). If yours isn't there, open an issue and tell us:
+First look through the [19 known faults](docs/known-issues.md). If yours isn't there, open an issue and tell us:
 
 - what you did, what you expected, and what happened instead
 - the Mac: chip, memory, version of macOS
