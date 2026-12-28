@@ -22,6 +22,17 @@ if not exist "%LOG_DIR%" mkdir "%LOG_DIR%" >nul 2>&1
 
 call :log "=== Virtual Aero Glass Express Staging started (MEDIA=%MEDIA%) ==="
 
+rem 0. Own driver signature: secure-boot-disk.cmd put the policy on the EFI partition before Windows started for
+rem    the first time. Note down that it is still there. Device encryption stays off: it would lock the disk to
+rem    the firmware's present settings.
+if exist "%MEDIA%\tools\secure-boot\*.cip" (
+    mountvol S: /S >>"%STAGE_LOG%" 2>&1
+    dir "S:\EFI\Microsoft\Boot\CiPolicies\Active" >>"%STAGE_LOG%" 2>&1
+    mountvol S: /D >>"%STAGE_LOG%" 2>&1
+    reg add "HKLM\SYSTEM\CurrentControlSet\Control\BitLocker" /v PreventDeviceEncryption /t REG_DWORD /d 1 /f >>"%STAGE_LOG%" 2>&1
+    call :log "Listed the policies on the EFI partition, turned device encryption off"
+)
+
 rem 1. Stage express scripts and express.cfg locally (avoid overwriting stage-express.cmd while executing locally).
 if exist "%MEDIA%\express\*" (
     for %%F in ("%MEDIA%\express\*") do (

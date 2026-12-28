@@ -874,6 +874,7 @@ def build_autounattend_xml(
     tpm_enabled: Optional[bool] = None,
     memory_mib: Optional[int] = None,
     disk_gib: Optional[int] = None,
+    own_driver_policy: bool = False,
 ) -> bytes:
     """Generate a UTF-8 (strictly NO BOM) multilingual Autounattend.xml driven by continuous NT version."""
     if nt_version is not None:
@@ -888,6 +889,8 @@ def build_autounattend_xml(
         raise ValueError(f"Unsupported firmware: {firmware!r}")
     if firmware == "ovmf-x64" and arch != "x64":
         raise ValueError("UEFI/GPT (ovmf-x64) requires x64 architecture")
+    if own_driver_policy and firmware != "ovmf-x64":
+        raise ValueError("A driver policy of your own requires UEFI firmware (ovmf-x64)")
 
     xml_arch = "amd64" if arch == "x64" else "x86"
     use_gpt = firmware == "ovmf-x64"
@@ -962,6 +965,7 @@ def build_autounattend_xml(
     # configured below Windows 11 hardware minimums (SeaBIOS, --no-tpm, < 4096 MiB RAM, < 64 GiB disk).
     effective_tpm = use_gpt if tpm_enabled is None else (use_gpt and bool(tpm_enabled))
     winpe_run_sync_xml = ""
+    winpe_cmds: List[Tuple[str, str]] = []
     bypass_values: List[str] = []
     if version_at_least_build(nt_ver, BUILD_WIN11_MIN):
         if not use_gpt or not effective_tpm:
@@ -972,19 +976,43 @@ def build_autounattend_xml(
             bypass_values.append("BypassRAMCheck")
         if disk_gib is not None and disk_gib < 64:
             bypass_values.append("BypassStorageCheck")
-    if bypass_values:
+    for val in bypass_values:
+        winpe_cmds.append((f"Win11 LabConfig {val}", f"reg add HKLM\\SYSTEM\\Setup\\LabConfig /v {val} /t REG_DWORD /d 1 /f"))
+    # Longmode: a driver policy of your own has to be on the EFI partition before the installed Windows starts
+    # for the first time, so secure-boot-disk.cmd makes the partitions instead of <DiskConfiguration>.
+    if own_driver_policy:
+        winpe_cmds.append(
+            (
+                "Prepare the disk for a driver signature of your own",
+                'cmd /c "for %d in (C D E F G H I J) do @if exist %d:\\VAG_EXPRESS.TAG '
+                'call %d:\\express\\secure-boot-disk.cmd %d:"',
+            )
+        )
+    if winpe_cmds:
         cmds = "\n".join(
             f"""        <RunSynchronousCommand wcm:action="add">
           <Order>{order}</Order>
-          <Description>Win11 LabConfig {val}</Description>
-          <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v {val} /t REG_DWORD /d 1 /f</Path>
+          <Description>{desc}</Description>
+          <Path>{_xe(path_cmd)}</Path>
         </RunSynchronousCommand>"""
-            for order, val in enumerate(bypass_values, start=1)
+            for order, (desc, path_cmd) in enumerate(winpe_cmds, start=1)
         )
         winpe_run_sync_xml = f"""
       <RunSynchronous>
 {cmds}
       </RunSynchronous>"""
+
+    disk_configuration_xml = f"""
+      <DiskConfiguration>
+        <Disk wcm:action="add">
+          <DiskID>0</DiskID>
+          <WillWipeDisk>true</WillWipeDisk>
+{disk_partitions_xml}
+        </Disk>
+        <WillShowUI>OnError</WillShowUI>
+      </DiskConfiguration>"""
+    if own_driver_policy:
+        disk_configuration_xml = ""
 
     # Strictly scope <OOBE> elements by continuous NT build milestones:
     # - < 7600 (Longhorn/Vista) MUST NOT include HideWirelessSetupInOOBE
@@ -1092,15 +1120,7 @@ def build_autounattend_xml(
       <UILanguage>{_xe(install_lang)}</UILanguage>
       <UserLocale>{_xe(user_locale)}</UserLocale>
     </component>{driver_component_xml}
-    <component name="Microsoft-Windows-Setup" processorArchitecture="{xml_arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <DiskConfiguration>
-        <Disk wcm:action="add">
-          <DiskID>0</DiskID>
-          <WillWipeDisk>true</WillWipeDisk>
-{disk_partitions_xml}
-        </Disk>
-        <WillShowUI>OnError</WillShowUI>
-      </DiskConfiguration>
+    <component name="Microsoft-Windows-Setup" processorArchitecture="{xml_arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">{disk_configuration_xml}
       <ImageInstall>
         <OSImage>
           <InstallFrom>
@@ -1742,6 +1762,11 @@ def find_qemu_img(override: Optional[Path] = None) -> Path:
     raise FileNotFoundError(
         "Could not locate qemu-img (checked Source/Build/QEMU-arm64/qemu-img and PATH). Pass --qemu-img."
     )
+
+
+def has_own_driver_policy(guest_tools_source: Optional[Path]) -> bool:
+    """Longmode: whether scripts/secure-boot.py put a driver policy of the user's own beside the guest tools."""
+    return guest_tools_source is not None and any((guest_tools_source / "secure-boot").glob("*.cip"))
 
 
 def find_default_guest_tools() -> Optional[Path]:
@@ -2975,6 +3000,8 @@ def build_express_setup_iso(
 
         use_nt5_script = installer_kind == "xp" or (build.isdigit() and int(build) < BUILD_INBOX_AHCI)
         tpl_names = ("xp-post-install.cmd",) if use_nt5_script else ("stage-express.cmd", "post-install.cmd")
+        if guest_tools_mode != "skip" and has_own_driver_policy(guest_tools_source):
+            tpl_names += ("secure-boot-disk.cmd",)
         for tpl_name in tpl_names:
             tpl_path = EXPRESS_TEMPLATES_DIR / tpl_name
             if not tpl_path.is_file():
@@ -3556,6 +3583,7 @@ def create_vm_from_args(
                     tpm_enabled=profile.tpm_enabled,
                     memory_mib=profile.memory_mib,
                     disk_gib=profile.disk_gib,
+                    own_driver_policy=has_own_driver_policy(gt_src),
                 )
                 win11_bypasses: List[str] = []
                 if version_at_least_build(profile.nt_version, BUILD_WIN11_MIN):

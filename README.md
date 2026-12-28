@@ -37,12 +37,12 @@ The rest comes from Virtual Aero Glass, and we haven't tested it: other versions
 
 - **Sleep.** Windows wouldn't wake up again, so Longmode doesn't offer it any. Shut Windows down when you're done.
 - **WinDbg's window can lag behind.** The last lines stay invisible until it draws itself again. [One command in Windows cures it.](docs/known-issues.md#you-may-notice-these)
-- **Secure Boot.** The graphics driver isn't signed by Microsoft. Windows runs in test mode, with Secure Boot off.
+- **Secure Boot, unless you sign the drivers yourself.** The graphics driver isn't signed by Microsoft, so Windows runs in test mode with Secure Boot off. [A new Windows can trust your own signature](docs/secure-boot.md) and leave test mode, but the kernel debugger needs Secure Boot off again.
 - **Hardware breakpoints slow the kernel.** They stop where they should. But while one is set in the kernel, kernel code runs at less than 1% of its speed. `int3`, the kind that WinDbg's `bp` sets, doesn't slow anything.
 - **Hyper-V and Memory integrity.** They need a processor that can run virtual machines itself. Windows doesn't see one here.
 - **Safety.** Nobody has reviewed the engine for security. Don't run malware in it.
 
-[All 18 known faults](docs/known-issues.md), with what each can do to you.
+[All 19 known faults](docs/known-issues.md), with what each can do to you.
 
 ## Speed
 

@@ -307,6 +307,15 @@ if "%VAG_WITH_HARNESS%"=="1" set "HARNESS_FLAG=/enable-dev-harness"
 set "TLS_FLAG="
 if %NT_BUILD_NUM% LEQ 7601 set "TLS_FLAG=/tlsfix"
 
+rem Longmode: Smart App Control refuses drivers that Microsoft hasn't signed, in test mode too. A new Windows 11
+rem only watches at first, but can switch it on by itself later. Then graphics and shared folders stop working
+rem (code 39 in Device Manager). So it is switched off before the drivers come in.
+if %NT_BUILD_NUM% GEQ 22621 (
+    reg add "HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy" /v VerifiedAndReputablePolicyState /t REG_DWORD /d 0 /f >>"%LOG%" 2>&1
+    if exist "%SystemRoot%\System32\CiTool.exe" "%SystemRoot%\System32\CiTool.exe" --refresh --json <nul >>"%LOG%" 2>&1
+    call :log "Switched Smart App Control off"
+)
+
 call :log "Invoking Guest Tools: %TOOLS_BAT% /quiet /norestart /nowinsat %TLS_FLAG% %DRIVER_FLAG% %HARNESS_FLAG%"
 call "%TOOLS_BAT%" /quiet /norestart /nowinsat %TLS_FLAG% %DRIVER_FLAG% %HARNESS_FLAG% >>"%LOG%" 2>&1
 set "TOOLS_RC=!ERRORLEVEL!"

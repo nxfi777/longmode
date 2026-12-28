@@ -14,11 +14,11 @@ One thing follows from it. Windows' power button is set to sleep, so it does not
 reg add HKCU\SOFTWARE\Microsoft\Avalon.Graphics /v DisableHWAcceleration /t REG_DWORD /d 1 /f
 ```
 
-**Secure Boot has to be off, and Windows runs in test mode.** Two drivers aren't signed by Microsoft: the one for graphics and the one for shared folders.
+**Windows runs in test mode, with Secure Boot off.** Two drivers aren't signed by Microsoft: the one for graphics and the one for shared folders. With Secure Boot on, Windows wouldn't load them, and the picture would stay at 1280 × 800 without 3D.
 
-The firmware itself can do Secure Boot. We put keys into it and turned test mode off. Windows started, and `Confirm-SecureBootUEFI` said `True`. But it didn't load the graphics driver (code 52), so the picture stayed at 1280 × 800 without 3D. Windows also refused to turn on kernel debugging or test mode, because Secure Boot protects those settings.
+A new Windows 11 can do without test mode, if you sign the two drivers yourself. [A script does it for you.](secure-boot.md) The price is kernel debugging: while Secure Boot is on, Windows refuses `bcdedit /debug on`. The script can turn it off for a while.
 
-Microsoft has an official way to trust your own drivers with Secure Boot on: [custom kernel signers](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/custom-kernel-signers). It needs your own keys in the firmware and a freshly installed or reset Windows 11, version 24H2 or later, any edition but Home. We haven't tried it.
+**Smart App Control has to stay off.** It refuses drivers that Microsoft hasn't signed, in test mode too. A new Windows 11 only watches at first, but it can switch Smart App Control on by itself later. We tried what happens then: no graphics driver and no shared folders (code 39), and a picture of 1280 × 800. "Express Install" switches it off. If you set Windows up with Virtual Aero Glass, do it yourself: Settings > Privacy & security > Windows Security > App & browser control > Smart App Control settings.
 
 **A hardware breakpoint in the kernel makes the kernel slow.** In programs, breakpoints, watchpoints and single steps run inside the engine at full speed. In the kernel they stop at the right place too, but QEMU's emulator takes over, as in the original. While a hardware breakpoint is set on a kernel address, kernel code on that processor runs at less than 1% of its speed. With a watchpoint it is 38%. A single step takes about 0.2 ms. `int3`, the kind that WinDbg's `bp` sets, doesn't slow anything. ([The test](../Source/HybridHypervisor/Tests/windows-driver))
 

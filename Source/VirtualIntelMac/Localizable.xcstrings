@@ -38219,6 +38219,42 @@
         }
       }
     },
+    "settings.security.secure-boot.on" : {
+      "comment" : "VIMMachineSettings.m: Secure Boot is on",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "On"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已开启"
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.on-note" : {
+      "comment" : "VIMMachineSettings.m: what Secure Boot means for this Windows",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This Windows only loads drivers signed by Microsoft or by you."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此Windows只加载由微软或您签名的驱动。"
+          }
+        }
+      }
+    },
     "settings.security.secure-boot.supported-off" : {
       "comment" : "VIMMachineSettings.m: Secure Boot supported-off status",
       "extractionState" : "manual",

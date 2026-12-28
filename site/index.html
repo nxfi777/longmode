@@ -112,13 +112,13 @@
   <ul class="limits">
     <li><b>Sleep</b> Windows wouldn’t wake up again, so Longmode doesn’t offer it any. Shut Windows down when you’re done.</li>
     <li><b>WinDbg’s window can lag</b> The last lines stay invisible until it draws itself again. <a href="https://github.com/nxfi777/longmode/blob/main/docs/known-issues.md#you-may-notice-these">One command in Windows cures it</a>.</li>
-    <li><b>Secure Boot</b> The graphics driver isn’t signed by Microsoft, so Windows runs in test mode with Secure Boot off.</li>
+    <li><b>Secure Boot, unless you sign the drivers yourself</b> The graphics driver isn’t signed by Microsoft, so Windows runs in test mode with Secure Boot off. <a href="https://github.com/nxfi777/longmode/blob/main/docs/secure-boot.md">A new Windows can trust your own signature</a> and leave test mode. For the kernel debugger you turn Secure Boot off again.</li>
     <li><b>Hardware breakpoints slow the kernel</b> They stop where they should. But while one is set in the kernel, kernel code runs at less than 1% of its speed. <code>int3</code>, the kind that WinDbg’s <code>bp</code> sets, doesn’t slow anything.</li>
     <li><b>Hyper-V and Memory integrity</b> They need a processor that can run virtual machines itself. Windows doesn’t see one here.</li>
     <li><b>Games with kernel anti-cheat</b> They refuse virtual machines, and we won’t help anyone around that.</li>
     <li><b>Malware analysis</b> Nobody has reviewed the engine for security. Don’t trust it to hold something hostile.</li>
     <li><b>Not tested yet</b> WinDbg on a second computer (for stopping the kernel from outside we used a small debugger of our own), 3D graphics, USB, shared folders, and other versions of Windows.</li>
-    <li><b>18 known faults</b> <a href="https://github.com/nxfi777/longmode/blob/main/docs/known-issues.md">Each one is written down</a>, with what it can do to you.</li>
+    <li><b>19 known faults</b> <a href="https://github.com/nxfi777/longmode/blob/main/docs/known-issues.md">Each one is written down</a>, with what it can do to you.</li>
   </ul>
 </section>
 

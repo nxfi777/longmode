@@ -11,6 +11,10 @@ Templates packaged by `Source/tools/vag-vm-create.py` into each VM's temporary
   immediately if Task Scheduler is reachable, and installs a `%SystemRoot%\Setup\Scripts\SetupComplete.cmd`
   hook so non-built-in local administrators under default UAC (`EnableLUA=1`) execute
   `post-install.cmd` reliably on first logon even when Windows 10/11 skips `HKLM\...\RunOnce`.
+- `secure-boot-disk.cmd` — Longmode's own, only on discs made by `scripts/secure-boot.py`.
+  Runs in Windows PE before Windows Setup, makes the partitions and puts the user's driver
+  policy on the EFI partition, because Windows only accepts it at its very first start
+  (`docs/secure-boot.md`).
 - `post-install.cmd` — Longhorn Post-Reset (`build >= 5219`) through Windows 11+
   (`x86`/`x64`). Invoked from `%SystemDrive%\vag\express\` by the self-deleting
   `VAGExpressPostInstall` SYSTEM logon task (with `SetupComplete.cmd` and

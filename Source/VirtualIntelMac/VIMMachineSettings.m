@@ -505,6 +505,21 @@ static NSView *VIMMemoryLogTickAxis(NSUInteger maxMiB, CGFloat width) {
     return axis;
 }
 
+// The firmware keeps its settings in this file, each as a 60-byte header (aa 55, then 3f for "in use"), a name and a value.
+static BOOL VIMSecureBootIsOn(NSURL *settings) {
+    NSData *data=[NSData dataWithContentsOfURL:settings options:NSDataReadingMappedIfSafe error:NULL];
+    NSData *name=[@"SecureBootEnable" dataUsingEncoding:NSUTF16LittleEndianStringEncoding];
+    const uint8_t *bytes=data.bytes;
+    NSRange rest=NSMakeRange(0,data.length);
+    while(rest.length) {
+        NSRange hit=[data rangeOfData:name options:0 range:rest];
+        if(hit.location==NSNotFound)return NO;
+        NSUInteger header=hit.location>=60?hit.location-60:NSNotFound,value=NSMaxRange(hit)+2;
+        if(header!=NSNotFound&&value<data.length&&bytes[header]==0xaa&&bytes[header+1]==0x55&&bytes[header+2]==0x3f)return bytes[value]==1;
+        rest=NSMakeRange(NSMaxRange(hit),data.length-NSMaxRange(hit));
+    }
+    return NO;
+}
 static NSTextField *VIMText(NSString *text,BOOL heading) {
     NSTextField *label=[NSTextField wrappingLabelWithString:text?:@""];label.selectable=NO;
     label.font=[NSFont systemFontOfSize:13 weight:heading?NSFontWeightSemibold:NSFontWeightRegular];
@@ -1620,7 +1635,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         sbIcon.translatesAutoresizingMaskIntoConstraints=NO;
         [sbIcon.widthAnchor constraintEqualToConstant:16].active=YES;
         [sbIcon.heightAnchor constraintEqualToConstant:16].active=YES;
-        NSTextField *sbStatus=VIMText(isUEFI
+        BOOL sbOn=isUEFI&&VIMSecureBootIsOn([self.machine.URL URLByAppendingPathComponent:@"State/OVMF_VARS.fd"]);
+        NSTextField *sbStatus=VIMText(sbOn
+            ?VIMLocalized(@"settings.security.secure-boot.on", @"On")
+            :isUEFI
             ?VIMLocalized(@"settings.security.secure-boot.supported-off", @"Supported (Off)")
             :VIMLocalized(@"settings.security.secure-boot.unavailable-bios", @"Unavailable"),NO);
         sbStatus.font=[NSFont systemFontOfSize:12];
@@ -1629,7 +1647,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         sbStatusRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
         sbStatusRow.alignment=NSLayoutAttributeCenterY;
         sbStatusRow.spacing=6;
-        NSTextField *sbNote=VIMText(isUEFI
+        NSTextField *sbNote=VIMText(sbOn
+            ?VIMLocalized(@"settings.security.secure-boot.on-note", @"This Windows only loads drivers signed by Microsoft or by you.")
+            :isUEFI
             ?VIMLocalized(@"settings.security.secure-boot.note", @"Kept off so Longmode drivers can load.")
             :VIMLocalized(@"settings.security.secure-boot.bios-note", @"Requires 64-bit UEFI firmware."),NO);
         sbNote.font=[NSFont systemFontOfSize:11.5];
