@@ -4,7 +4,7 @@ One script does it, from a fresh clone to an app you can open. It installs nothi
 
 ## What you need
 
-- A Mac with Apple silicon and macOS 26 or later. We have built it on macOS 26.6 with an M4 Pro. macOS 27 should work and hasn't been tried.
+- A Mac with Apple silicon and macOS 26 or later. We have built it on macOS 26.6 with an M4 Pro and Xcode 27.0. macOS 27 should work and hasn't been tried.
 - Xcode 26 or later from the App Store, opened once so that it can finish its setup. The command line tools alone aren't enough.
 - [Homebrew](https://brew.sh), and from it `brew install glib libusb ninja pixman sdl2-compat`
 - 3 GB of free space.
@@ -20,7 +20,7 @@ open build/Longmode.app
 
 The folder's path must not contain a space, because QEMU's build can't handle one. `JOBS=4 scripts/build.sh` leaves more of the Mac to you while it runs. After a change, run the script again. It does only what the change needs.
 
-The downloads are 130 MB. After them, everything up to QEMU takes about a minute and a half on an M4 Pro.
+The downloads are 130 MB. After them, the build takes about two and a half minutes on an M4 Pro.
 
 ## What the script does
 
